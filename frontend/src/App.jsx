@@ -438,7 +438,10 @@ export default function App() {
       assigned[deckIndex] = track.id;
       patchState({ deckTracks: assigned });
 
-      api(`/analyze/${track.id}`).then((a) => {
+      // POST is the only analyze route; the server answers from its cache when
+      // the track was analyzed before. (A GET here 404'd silently, so decks
+      // loaded with no BPM, key or beat grid until Analyze was clicked.)
+      api(`/analyze/${track.id}`, { method: "POST" }).then((a) => {
         deck.setAnalysis(a);
         setAnalyses((s) => ({ ...s, [deckIndex]: a }));
         setTracks((ts) => ts.map((t) => t.id === track.id
@@ -621,9 +624,9 @@ export default function App() {
     setBusy("");
   };
 
-  const loadedIds = new Set(
-    (decksRef.current || []).map((d) => d?.trackId).filter(Boolean)
-  );
+  // Rebuilt only when the loaded ids change, so memoized panels see a stable Set.
+  const loadedKey = (decksRef.current || []).map((d) => d?.trackId || "").join(",");
+  const loadedIds = useMemo(() => new Set(loadedKey.split(",").filter(Boolean)), [loadedKey]);
   const missingCount = tracks.filter((t) => !t.size).length;
   const utilityProps = {
     canvasRef, visualOn, visualBusy, ready,
@@ -665,43 +668,69 @@ export default function App() {
     });
   }, [tracks, search, sortBy]);
 
+  // Handlers reach the latest state through this ref, so the handler objects
+  // below are created once and stay referentially stable. That lets the
+  // memoized decks and panels skip crossfader moves, AutoMix's 20 Hz fader
+  // updates and health pings.
+  const latest = useRef(null);
+  latest.current = {
+    analyzeDeck, syncDeck, setRateFor, setEqFor, separateDeck, setStemVolume, stemNames,
+    loadTrack, downloadLocal, redownloadTrack, enrichTrack, removeTrack, download,
+  };
+  const stable = useMemo(() => {
+    const call = (name) => (...args) => latest.current[name](...args);
+    return {
+      loadTrack: call("loadTrack"),
+      downloadLocal: call("downloadLocal"),
+      redownloadTrack: call("redownloadTrack"),
+      enrichTrack: call("enrichTrack"),
+      removeTrack: call("removeTrack"),
+      download: call("download"),
+    };
+  }, []);
+  const deckHandlers = useMemo(() => [0, 1].map((i) => ({
+    onActivate: () => setActiveDeck(i),
+    onAnalyze: () => latest.current.analyzeDeck(i),
+    onSync: (idx) => latest.current.syncDeck(idx),
+    onRate: (rate) => latest.current.setRateFor(i, rate),
+    onEq: (band, value) => latest.current.setEqFor(i, band, value),
+    onSeparate: (idx) => latest.current.separateDeck(idx),
+    onStemVolume: (name, value) => latest.current.setStemVolume(i, name, value),
+    setHotCues: (c) => {
+      setCues((s) => s.map((x, j) => (j === i ? c : x)));
+      const id = decksRef.current?.[i]?.trackId;
+      if (id) patchState({ cuesByTrack: { ...loadState().cuesByTrack, [id]: c } });
+    },
+    onStem: (name) => {
+      const id = decksRef.current?.[i]?.trackId;
+      if (id) patchState({ stems: { ...loadState().stems, [id]: name } });
+      const names = latest.current.stemNames[i];
+      setStemMix((prev) => prev.map((m, j) => {
+        if (j !== i) return m;
+        const next = {};
+        for (const s of names) next[s] = !name || s === name ? 1 : 0;
+        return next;
+      }));
+      setDeckState((x) => x + 1);
+    },
+  })), []);
+
   const deckView = (i) => (
     <DeckView
       key={i}
       index={i}
+      version={deckState}
       active={activeDeck === i}
-      onActivate={() => setActiveDeck(i)}
       deck={decksRef.current?.[i] || EMPTY_DECK}
       analysis={analyses[i]}
       waveform={waves[i]}
-      onAnalyze={() => analyzeDeck(i)}
-      onSync={syncDeck}
-      onRate={(rate) => setRateFor(i, rate)}
-      onEq={(band, value) => setEqFor(i, band, value)}
       eq={eqs[i]}
       autoMixTo={autoMixTo}
       hotCues={cues[i]}
-      setHotCues={(c) => {
-        setCues((s) => s.map((x, j) => (j === i ? c : x)));
-        const id = decksRef.current?.[i]?.trackId;
-        if (id) patchState({ cuesByTrack: { ...loadState().cuesByTrack, [id]: c } });
-      }}
-      onSeparate={separateDeck}
       separating={separating[i]}
       stemNames={stemNames[i]}
       stemMix={stemMix[i]}
-      onStem={(name) => {
-        const id = decksRef.current?.[i]?.trackId;
-        if (id) patchState({ stems: { ...loadState().stems, [id]: name } });
-        setStemMix((prev) => prev.map((m, j) => {
-          if (j !== i) return m;
-          const next = {};
-          for (const s of stemNames[i]) next[s] = !name || s === name ? 1 : 0;
-          return next;
-        }));
-        setDeckState((x) => x + 1);
-      }}
-      onStemVolume={(name, value) => setStemVolume(i, name, value)}
+      {...deckHandlers[i]}
     />
   );
 
@@ -756,15 +785,15 @@ export default function App() {
         setSortBy={setSortBy}
         url={url}
         setUrl={setUrl}
-        download={download}
+        download={stable.download}
         busy={busy}
         ready={ready}
         fmtSize={fmtSize}
-        loadTrack={loadTrack}
-        downloadLocal={downloadLocal}
-        redownloadTrack={redownloadTrack}
-        enrichTrack={enrichTrack}
-        removeTrack={removeTrack}
+        loadTrack={stable.loadTrack}
+        downloadLocal={stable.downloadLocal}
+        redownloadTrack={stable.redownloadTrack}
+        enrichTrack={stable.enrichTrack}
+        removeTrack={stable.removeTrack}
       />
 
       <div className="deck-switcher" role="tablist" aria-label="Visible deck">
@@ -818,7 +847,7 @@ export default function App() {
         wheelKey={wheelKey}
         setWheelKey={setWheelKey}
         suggestions={suggestions}
-        loadTrack={loadTrack}
+        loadTrack={stable.loadTrack}
       />
 
       <SamplerPanel

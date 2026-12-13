@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 
-export default function LibraryPanel({
+function LibraryPanel({
   tracks,
   visibleTracks,
   loadedIds,
@@ -145,3 +145,7 @@ export default function LibraryPanel({
     </>
   );
 }
+
+// Memoized: App passes stable handlers, so the list skips crossfader and
+// AutoMix updates.
+export default React.memo(LibraryPanel);

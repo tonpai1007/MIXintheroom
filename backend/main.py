@@ -1,6 +1,7 @@
 """FastAPI backend for the djay-style YouTube DJ web app."""
 import mimetypes
 import shutil
+from functools import lru_cache
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -45,13 +46,22 @@ class DownloadIn(BaseModel):
     url: str
 
 
+@lru_cache(maxsize=1)
+def _toolchain() -> dict:
+    # Polled every 15 s by every open tab; the PATH scan never changes while
+    # the server runs, so do it once.
+    return {
+        "node": shutil.which("node") is not None,
+        "ffmpeg": Path(library.FFMPEG).exists(),
+    }
+
+
 @app.get("/api/health")
 def get_health():
     return {
         "status": "ok",
         "tracks": db.count_tracks(),
-        "node": shutil.which("node") is not None,
-        "ffmpeg": Path(library.FFMPEG).exists(),
+        **_toolchain(),
         "analysis_version": analysis.ANALYSIS_VERSION,
     }
 

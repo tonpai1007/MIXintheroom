@@ -1,7 +1,7 @@
 import React from "react";
 import CamelotWheel from "../CamelotWheel.jsx";
 
-export default function HarmonicPanel({
+function HarmonicPanel({
   targetKey,
   activeBpm,
   activeCamelot,
@@ -68,3 +68,6 @@ export default function HarmonicPanel({
     </section>
   );
 }
+
+// Memoized alongside the stable loadTrack handler App passes in.
+export default React.memo(HarmonicPanel);

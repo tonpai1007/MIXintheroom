@@ -74,15 +74,44 @@ def save_cached(path: Path, analysis: dict) -> None:
     )
 
 
-def waveform(path: Path, points: int = 400) -> list[float]:
-    """Downsample the audio into a normalized peak envelope for waveform drawing."""
-    y, sr = librosa.load(str(path), sr=8000, mono=True)
+WAVEFORM_VERSION = 1
+
+
+def _peak_envelope(path: Path, points: int) -> list[float]:
+    # A peak envelope needs no resampling: read the native samples and take the
+    # max per bucket with numpy. librosa.load(sr=8000) resampled the whole track
+    # first, which cost seconds warm and close to a minute cold.
+    y, _ = sf.read(str(path), dtype="float32", always_2d=True)
+    y = np.abs(y).max(axis=1)
     if len(y) == 0:
         return [0.0] * points
-    # Peak envelope over `points` buckets.
-    bucket = max(1, len(y) // points)
-    env = np.array([np.abs(y[i:i + bucket]).max() for i in range(0, len(y), bucket)])
-    env = env[:points]
-    if env.max() > 0:
-        env = env / env.max()
+    if len(y) < points:
+        y = np.pad(y, (0, points - len(y)))
+    # Bucket edges cover the whole track, so the tail is never dropped.
+    edges = np.linspace(0, len(y), points + 1).astype(np.int64)
+    env = np.maximum.reduceat(y, edges[:-1])
+    peak = float(env.max())
+    if peak > 0:
+        env = env / peak
     return [round(float(v), 4) for v in env]
+
+
+def waveform(path: Path, points: int = 400) -> list[float]:
+    """Normalized peak envelope for waveform drawing, cached next to the audio."""
+    cache = path.with_suffix(".waveform.json")
+    try:
+        if cache.stat().st_mtime >= path.stat().st_mtime:
+            data = json.loads(cache.read_text(encoding="utf-8"))
+            if data.get("version") == WAVEFORM_VERSION and data.get("points") == points:
+                return data["peaks"]
+    except (OSError, json.JSONDecodeError, KeyError):
+        pass
+    peaks = _peak_envelope(path, points)
+    try:
+        cache.write_text(
+            json.dumps({"version": WAVEFORM_VERSION, "points": points, "peaks": peaks}),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass  # a read-only library still gets a waveform, just uncached
+    return peaks

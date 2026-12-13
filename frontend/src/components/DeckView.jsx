@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import LiveWave from "./LiveWave.jsx";
 
-export default function DeckView({ index, deck, analysis, waveform, active, onActivate, onAnalyze, onSync, hotCues, setHotCues, onSeparate, separating, stemNames, stemMix, onStem, onStemVolume, eq, onEq, onRate, autoMixTo }) {
+function DeckView({ index, deck, analysis, waveform, active, onActivate, onAnalyze, onSync, hotCues, setHotCues, onSeparate, separating, stemNames, stemMix, onStem, onStemVolume, eq, onEq, onRate, autoMixTo }) {
   const [, force] = useState(0);
   const [fx, setFx] = useState({ filter: 0, echo: 0 });
   const dur = deck.duration || analysis?.duration || 1;
@@ -225,3 +225,7 @@ export default function DeckView({ index, deck, analysis, waveform, active, onAc
     </div>
   );
 }
+
+// Memoized: the deck object is mutable, so App passes `version` (its deckState
+// counter) to re-render on transport changes; every handler prop is stable.
+export default React.memo(DeckView);

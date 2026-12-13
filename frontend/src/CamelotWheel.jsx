@@ -22,7 +22,7 @@ const RINGS = {
   A: { r1: 37, r2: 61, label: 49 },
 };
 
-export default function CamelotWheel({ current, selected, bpm, onPick }) {
+function CamelotWheel({ current, selected, bpm, onPick }) {
   const target = selected || current;
   const wedges = [];
 
@@ -85,3 +85,5 @@ export default function CamelotWheel({ current, selected, bpm, onPick }) {
     </svg>
   );
 }
+
+export default React.memo(CamelotWheel);

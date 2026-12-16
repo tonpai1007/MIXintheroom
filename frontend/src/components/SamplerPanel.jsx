@@ -21,7 +21,15 @@ export default function SamplerPanel({
         </button>
         <div className="pads">
           {Array.from({ length: 8 }, (_, i) => (
-            <button key={i} disabled={!slices[i]} aria-label={`Play slice ${i + 1}`} onMouseDown={() => triggerPad(i)}>
+            <button key={i} disabled={!slices[i]} aria-label={`Play slice ${i + 1}`} 
+              onMouseDown={() => triggerPad(i)}
+              onKeyDown={(e) => {
+                if ((e.key === "Enter" || e.key === " ") && !e.repeat) {
+                  e.preventDefault();
+                  triggerPad(i);
+                }
+              }}
+            >
               {i + 1}
             </button>
           ))}

@@ -1,5 +1,6 @@
 """Audio analysis: BPM, beat grid, and key detection via librosa."""
 import json
+import threading
 from pathlib import Path
 import numpy as np
 import librosa
@@ -74,44 +75,129 @@ def save_cached(path: Path, analysis: dict) -> None:
     )
 
 
-WAVEFORM_VERSION = 1
+_locks: dict[str, threading.Lock] = {}
+_locks_guard = threading.Lock()
 
 
-def _peak_envelope(path: Path, points: int) -> list[float]:
-    # A peak envelope needs no resampling: read the native samples and take the
-    # max per bucket with numpy. librosa.load(sr=8000) resampled the whole track
-    # first, which cost seconds warm and close to a minute cold.
-    y, _ = sf.read(str(path), dtype="float32", always_2d=True)
-    y = np.abs(y).max(axis=1)
+def _lock_for(path: Path) -> threading.Lock:
+    with _locks_guard:
+        return _locks.setdefault(str(path.resolve()), threading.Lock())
+
+
+def ensure_analysis(path: Path) -> dict:
+    """Cached analysis, computing it once even if several callers ask at once.
+
+    The background pass after a download and a deck load can race for the same
+    track; the second caller waits and then reads the first one's cache.
+    """
+    with _lock_for(path):
+        cached = load_cached(path)
+        if cached:
+            return cached
+        result = analyze(path)
+        save_cached(path, result)
+        return result
+
+
+WAVEFORM_VERSION = 2
+
+# Crossovers for the three drawn bands, in Hz: kick and bass, then the body of
+# the mix, then hats and air.
+_LOW_HZ = 250.0
+_HIGH_HZ = 4000.0
+_FFT = 2048
+_HOP = 1024
+_FRAMES_PER_CHUNK = 2048  # bounds STFT memory to ~16 MB however long the track
+
+
+def _band_powers(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray]:
+    """Mean power per STFT frame in the low, mid and high bands, with frame centres."""
+    pad = _FFT // 2
+    y = np.pad(y, (pad, pad))
+    n_frames = 1 + max(0, len(y) - _FFT) // _HOP
+    freqs = np.fft.rfftfreq(_FFT, 1.0 / sr)
+    masks = [
+        (freqs > 20) & (freqs < _LOW_HZ),
+        (freqs >= _LOW_HZ) & (freqs < _HIGH_HZ),
+        freqs >= _HIGH_HZ,
+    ]
+    window = np.hanning(_FFT).astype(np.float32)
+    frames = np.lib.stride_tricks.sliding_window_view(y, _FFT)[::_HOP][:n_frames]
+    out = np.zeros((3, n_frames), dtype=np.float64)
+    for i in range(0, n_frames, _FRAMES_PER_CHUNK):
+        spec = np.abs(np.fft.rfft(frames[i:i + _FRAMES_PER_CHUNK] * window, axis=1)) ** 2
+        for b, mask in enumerate(masks):
+            out[b, i:i + len(spec)] = spec[:, mask].mean(axis=1) if mask.any() else 0.0
+    centres = np.arange(n_frames) * _HOP  # in samples of the unpadded signal
+    return out, centres
+
+
+def _normalise(env: np.ndarray) -> list[float]:
+    peak = float(env.max()) if env.size else 0.0
+    if peak > 0:
+        env = env / peak
+    return [round(float(v), 4) for v in np.clip(env, 0.0, 1.0)]
+
+
+def _bands(path: Path, points: int) -> dict:
+    # Read the native samples; no resampling (librosa.load(sr=...) resampled the
+    # whole track first, which cost seconds warm and close to a minute cold).
+    y, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    y = y.mean(axis=1)
     if len(y) == 0:
-        return [0.0] * points
+        return {k: [0.0] * points for k in ("amp", "low", "mid", "high")}
     if len(y) < points:
         y = np.pad(y, (0, points - len(y)))
     # Bucket edges cover the whole track, so the tail is never dropped.
     edges = np.linspace(0, len(y), points + 1).astype(np.int64)
-    env = np.maximum.reduceat(y, edges[:-1])
-    peak = float(env.max())
-    if peak > 0:
-        env = env / peak
-    return [round(float(v), 4) for v in env]
+
+    # Loudness, not peaks: RMS per bucket, so a sparse breakdown with the same
+    # peak level as a dense drop still draws visibly lower.
+    sq = y.astype(np.float64) ** 2
+    counts = np.diff(edges)
+    amp = np.sqrt(np.add.reduceat(sq, edges[:-1]) / counts)
+
+    powers, centres = _band_powers(y, sr)
+    # Average the frames whose centre falls in each bucket; a bucket narrower
+    # than one hop takes the nearest frame instead of coming out empty.
+    idx = np.clip(np.searchsorted(centres, edges, side="left"), 0, len(centres))
+    bands = np.zeros((3, points))
+    for p in range(points):
+        lo, hi = idx[p], idx[p + 1]
+        if hi > lo:
+            bands[:, p] = powers[:, lo:hi].mean(axis=1)
+        else:
+            mid = (edges[p] + edges[p + 1]) // 2
+            bands[:, p] = powers[:, min(int(mid // _HOP), powers.shape[1] - 1)]
+    bands = np.sqrt(bands)  # power to amplitude, so heights read like the amp lane
+
+    return {
+        "amp": _normalise(amp),
+        "low": _normalise(bands[0]),
+        "mid": _normalise(bands[1]),
+        "high": _normalise(bands[2]),
+    }
 
 
-def waveform(path: Path, points: int = 400) -> list[float]:
-    """Normalized peak envelope for waveform drawing, cached next to the audio."""
+def waveform(path: Path, points: int = 400) -> dict:
+    """Loudness envelope plus low/mid/high band envelopes, each normalised to 0-1.
+
+    Cached next to the audio and invalidated when the audio file is newer.
+    """
     cache = path.with_suffix(".waveform.json")
     try:
         if cache.stat().st_mtime >= path.stat().st_mtime:
             data = json.loads(cache.read_text(encoding="utf-8"))
             if data.get("version") == WAVEFORM_VERSION and data.get("points") == points:
-                return data["peaks"]
+                return data["bands"]
     except (OSError, json.JSONDecodeError, KeyError):
         pass
-    peaks = _peak_envelope(path, points)
+    bands = _bands(path, points)
     try:
         cache.write_text(
-            json.dumps({"version": WAVEFORM_VERSION, "points": points, "peaks": peaks}),
+            json.dumps({"version": WAVEFORM_VERSION, "points": points, "bands": bands}),
             encoding="utf-8",
         )
     except OSError:
         pass  # a read-only library still gets a waveform, just uncached
-    return peaks
+    return bands

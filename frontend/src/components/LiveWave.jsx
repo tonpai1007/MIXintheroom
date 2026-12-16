@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import Waveform from "./Waveform.jsx";
 
-export default function LiveWave({ deck, peaks, duration, beats, onSeek, children }) {
+export default function LiveWave({ deck, peaks, duration, beats, onSeek, label, disabled, children }) {
   const [, tick] = useState(0);
   // Poll only while audio is actually moving. A paused deck costs nothing.
   useEffect(() => {
@@ -14,7 +14,7 @@ export default function LiveWave({ deck, peaks, duration, beats, onSeek, childre
   return (
     <>
       <div className="wave-wrap">
-        <Waveform peaks={peaks} position={pos} duration={duration} beats={beats} onSeek={onSeek} />
+        <Waveform peaks={peaks} position={pos} duration={duration} beats={beats} onSeek={onSeek} label={label} disabled={disabled} />
         {children}
       </div>
       <div className="time">{fmt(pos)} / {fmt(duration)}</div>

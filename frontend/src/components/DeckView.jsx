@@ -16,6 +16,7 @@ function DeckView({ index, deck, analysis, waveform, active, onActivate, onAnaly
     <div
       className={`deck ${index === 0 ? "deck-a" : "deck-b"} ${active ? "active" : ""} ${hasTrack ? "" : "empty"}`}
       onClick={onActivate}
+      onFocus={onActivate}
     >
       <div className="deck-head">
         <span className="deck-id">{index === 0 ? "A" : "B"}</span>
@@ -34,6 +35,8 @@ function DeckView({ index, deck, analysis, waveform, active, onActivate, onAnaly
         peaks={waveform}
         duration={dur}
         beats={analysis?.beats}
+        label={`Deck ${index === 0 ? "A" : "B"} position`}
+        disabled={!hasTrack}
         onSeek={(s) => { deck.seek(s); rerender(); }}
       >
         {!hasTrack && (

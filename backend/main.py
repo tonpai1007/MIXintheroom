@@ -1,10 +1,12 @@
 """FastAPI backend for the djay-style YouTube DJ web app."""
 import mimetypes
+import logging
 import shutil
+import threading
 from functools import lru_cache
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -81,8 +83,45 @@ def post_session(body: dict[str, object]):
     return db.save_session(body)
 
 
+def _record_analysis(track_id: str, path: Path) -> dict:
+    """Analyze (or read the cache) and index BPM/key/camelot for the library."""
+    result = analysis.ensure_analysis(path)
+    camelot = harmonic.to_camelot(result.get("key", ""))
+    library.set_analysis(
+        track_id, result.get("bpm"), result.get("key", ""), camelot,
+        result.get("version", 0),
+    )
+    return {**result, "camelot": camelot}
+
+
+log = logging.getLogger("dj")
+
+
+def _prepare(track_id: str) -> None:
+    """Warm the waveform and analysis caches so the first deck load is instant."""
+    try:
+        path = library.track_path(track_id)
+        analysis.waveform(path)
+        _record_analysis(track_id, path)
+    except Exception as e:  # background work must never take the server down
+        log.warning("Background analysis of %s failed: %s", track_id, e)
+
+
+def _backfill() -> None:
+    for track in db.list_tracks(limit=100000):
+        if (track.get("analyzed_version") or 0) < analysis.ANALYSIS_VERSION and track.get("size"):
+            _prepare(track["id"])
+
+
+@app.on_event("startup")
+def start_backfill() -> None:
+    # Tracks downloaded before analysis ran automatically still have no BPM or
+    # key in the library; catch them up one at a time, off the request path.
+    threading.Thread(target=_backfill, name="dj-backfill", daemon=True).start()
+
+
 @app.post("/api/download")
-def post_download(body: DownloadIn):
+def post_download(body: DownloadIn, background: BackgroundTasks):
     existing = db.find_by_source_url(body.url)
     try:
         track = library.download(body.url, track_id=existing["id"] if existing else None)
@@ -97,11 +136,12 @@ def post_download(body: DownloadIn):
                 track = {**track, "id": orphan["id"], "file": adopted}
     library.save_meta(track)
     db.write_source_manifest()
+    background.add_task(_prepare, track["id"])
     return track
 
 
 @app.post("/api/redownload/{track_id}")
-def post_redownload(track_id: str):
+def post_redownload(track_id: str, background: BackgroundTasks):
     """Restore a track's audio from its saved source URL (e.g. after file loss)."""
     track = library.get_track(track_id)
     if not track:
@@ -114,6 +154,7 @@ def post_redownload(track_id: str):
         raise HTTPException(status_code=400, detail=str(e))
     library.save_meta(fresh)
     db.write_source_manifest()
+    background.add_task(_prepare, fresh["id"])
     return fresh
 
 
@@ -123,21 +164,10 @@ def post_analyze(track_id: str):
         path = library.track_path(track_id)
     except library.DownloadError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    cached = analysis.load_cached(path)
-    if cached:
-        result = cached
-    else:
-        try:
-            result = analysis.analyze(path)
-        except Exception as e:  # librosa can fail on odd files
-            raise HTTPException(status_code=500, detail=f"Analysis failed: {e}")
-        analysis.save_cached(path, result)
-    camelot = harmonic.to_camelot(result.get("key", ""))
-    library.set_analysis(
-        track_id, result.get("bpm"), result.get("key", ""), camelot,
-        result.get("version", 0),
-    )
-    return {**result, "camelot": camelot}
+    try:
+        return _record_analysis(track_id, path)
+    except Exception as e:  # librosa can fail on odd files
+        raise HTTPException(status_code=500, detail=f"Analysis failed: {e}")
 
 
 @app.get("/api/waveform/{track_id}")

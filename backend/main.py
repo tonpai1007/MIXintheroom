@@ -1,4 +1,5 @@
 """FastAPI backend for the djay-style YouTube DJ web app."""
+import json
 import mimetypes
 import logging
 import shutil
@@ -6,9 +7,9 @@ import threading
 from functools import lru_cache
 from pathlib import Path
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -42,6 +43,30 @@ async def cache_headers(request, call_next):
     elif path == "/" or path.endswith(".html") or path == "/keylock-worklet.js":
         response.headers["Cache-Control"] = "no-cache"
     return response
+
+
+# Audio and waveforms can change under the same URL (a redownload replaces the
+# file), so the browser keeps them but revalidates every time: "no-cache" plus
+# an ETag from size and mtime. An unchanged 15 MB WAV then costs one 304.
+_REVALIDATE = "no-cache"
+
+
+def _etag(path: Path, salt: str = "") -> str:
+    st = path.stat()
+    return f'"{st.st_size:x}-{st.st_mtime_ns:x}{salt}"'
+
+
+def _not_modified(request: Request, etag: str) -> bool:
+    sent = request.headers.get("if-none-match", "")
+    return etag in [t.strip() for t in sent.split(",")] or sent.strip() == "*"
+
+
+def _cached_file(request: Request, path: Path, media_type: str) -> Response:
+    etag = _etag(path)
+    headers = {"ETag": etag, "Cache-Control": _REVALIDATE}
+    if _not_modified(request, etag):
+        return Response(status_code=304, headers=headers)
+    return FileResponse(path, media_type=media_type, headers=headers)
 
 
 class DownloadIn(BaseModel):
@@ -171,21 +196,25 @@ def post_analyze(track_id: str):
 
 
 @app.get("/api/waveform/{track_id}")
-def get_waveform(track_id: str):
+def get_waveform(track_id: str, request: Request):
     try:
         path = library.track_path(track_id)
     except library.DownloadError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    return {"waveform": analysis.waveform(path)}
+    etag = _etag(path, f"-w{analysis.WAVEFORM_VERSION}")
+    headers = {"ETag": etag, "Cache-Control": _REVALIDATE}
+    if _not_modified(request, etag):
+        return Response(status_code=304, headers=headers)
+    return JSONResponse({"waveform": analysis.waveform(path)}, headers=headers)
 
 
 @app.get("/api/audio/{track_id}")
-def get_audio(track_id: str):
+def get_audio(track_id: str, request: Request):
     try:
         path = library.track_path(track_id)
     except library.DownloadError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    return FileResponse(path, media_type="audio/wav")
+    return _cached_file(request, path, "audio/wav")
 
 
 @app.post("/api/separate/{track_id}")
@@ -206,13 +235,52 @@ def get_job(job_id: str):
     return job
 
 
+_KEEPALIVE_S = 15.0
+
+
+def _job_events(job_id: str):
+    """Server-sent events for one job: its state on connect, then every change.
+
+    Ends after "done" or "error". A comment line every 15 s keeps proxies from
+    closing the stream and lets a vanished client surface as a write error.
+    """
+    seen = jobs.version()
+    last = None
+    while True:
+        job = jobs.get(job_id)
+        if job is None:
+            yield f"event: missing\ndata: {json.dumps({'id': job_id})}\n\n"
+            return
+        state = (job["status"], job.get("updated_at"))
+        if state != last:
+            last = state
+            yield f"data: {json.dumps(job)}\n\n"
+            if job["status"] in ("done", "error"):
+                return
+        now = jobs.wait_for_change(seen, _KEEPALIVE_S)
+        if now == seen:
+            yield ": keepalive\n\n"
+        seen = now
+
+
+@app.get("/api/jobs/{job_id}/events")
+def get_job_events(job_id: str):
+    if not jobs.get(job_id):
+        raise HTTPException(status_code=404, detail="Job not found")
+    return StreamingResponse(
+        _job_events(job_id),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.get("/api/stems/{track_id}/{stem}.wav")
-def get_stem(track_id: str, stem: str):
+def get_stem(track_id: str, stem: str, request: Request):
     try:
         path = stems.stem_path(track_id, stem)
     except library.DownloadError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    return FileResponse(path, media_type="audio/wav")
+    return _cached_file(request, path, "audio/wav")
 
 
 @app.post("/api/enrich/{track_id}")

@@ -56,7 +56,33 @@ async function api(path, opts) {
 }
 
 // Poll a background job until it finishes; report intermediate status.
-async function waitForJob(jobId, onStatus) {
+// Follow a background job until it finishes, reporting each status change.
+// The server pushes changes over an event stream the moment they happen; if
+// the stream can't be opened (or drops), fall back to polling.
+function waitForJob(jobId, onStatus) {
+  if (typeof EventSource === "undefined") return pollJob(jobId, onStatus);
+  return new Promise((resolve, reject) => {
+    const es = new EventSource(`${API}/jobs/${jobId}/events`);
+    let settled = false;
+    const finish = (fn, value) => { settled = true; es.close(); fn(value); };
+    es.onmessage = (e) => {
+      const job = JSON.parse(e.data);
+      if (onStatus) onStatus(job);
+      if (job.status === "done") finish(resolve, job.result);
+      else if (job.status === "error") finish(reject, new Error(job.error || "Job failed"));
+    };
+    es.addEventListener("missing", () => finish(reject, new Error("Job not found")));
+    // EventSource would reconnect forever on its own; poll instead.
+    es.onerror = () => {
+      if (settled) return;
+      settled = true;
+      es.close();
+      pollJob(jobId, onStatus).then(resolve, reject);
+    };
+  });
+}
+
+async function pollJob(jobId, onStatus) {
   for (;;) {
     const job = await api(`/jobs/${jobId}`);
     if (onStatus) onStatus(job);

@@ -7,6 +7,13 @@ export default function UtilityRow({
   ready,
   toggleVisuals,
   nextVisual,
+  signalVisual,
+  visualAuto,
+  toggleVisualAuto,
+  visualCue,
+  fullscreenVisual,
+  videoRec,
+  toggleVideoRec,
   midi,
   connectMidi,
   focusMode = false,
@@ -23,8 +30,18 @@ export default function UtilityRow({
           >
             {visualBusy ? "Loading…" : visualOn ? "VISUALS ON" : "VISUALS OFF"}
           </button>
-          <button onClick={nextVisual} disabled={!visualOn}>NEXT VISUAL</button>
-          <span className="hint">MilkDrop visuals reacting to the master mix (WebGL)</span>
+          <button onClick={signalVisual} disabled={!visualOn} title="Live waveform, spectrum ring and kick pulse">SIGNAL</button>
+          <button onClick={nextVisual} disabled={!visualOn} title="Random MilkDrop preset, with the live waveform and bass push added">NEXT VISUAL</button>
+          <button className={visualAuto ? "on" : ""} onClick={toggleVisualAuto} disabled={!visualOn} aria-pressed={visualAuto} title="Let the visuals follow the song: a planned visual for each part of the track, or a change every 16 bars until its plan is ready">AUTO</button>
+          <button onClick={fullscreenVisual} disabled={!visualOn} title="Show the visuals full screen (Esc to leave)">FULL SCREEN</button>
+          <button className={videoRec ? "on" : ""} onClick={toggleVideoRec} disabled={!visualOn} aria-pressed={videoRec} title="Record the visuals with the master mix as a video file">{videoRec ? "STOP VIDEO" : "REC VIDEO"}</button>
+          {visualAuto && visualCue ? (
+            <span className="hint" title={`${visualCue.preset}${visualCue.why ? ` (${visualCue.why})` : ""}`}>
+              {visualCue.source === "claude" ? "Directed by Claude" : "Directed locally"}: {visualCue.label}
+            </span>
+          ) : (
+            <span className="hint">Driven by the live sound, the beat grid, both decks, stems and key</span>
+          )}
         </div>
         <canvas ref={canvasRef} className="visual-canvas" aria-label="Audio-reactive visuals" />
       </section>

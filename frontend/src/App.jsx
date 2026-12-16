@@ -4,6 +4,8 @@ import { AutoMix, isHarmonic } from "./automix.js";
 import { MidiManager, DEFAULT_MAP } from "./midi.js";
 import { loadState, patchState, hydrateState } from "./persistence.js";
 import { Visuals } from "./visuals.js";
+import { Director, cueIndex } from "./director.js";
+import { updateMix, lead } from "./mixState.js";
 import { startCyberTheme } from "./cyber.js";
 import LibraryPanel from "./components/LibraryPanel.jsx";
 import DeckView from "./components/DeckView.jsx";
@@ -138,6 +140,15 @@ export default function App() {
   const recBlobRef = useRef(null);
   const [visualOn, setVisualOn] = useState(false);
   const [visualBusy, setVisualBusy] = useState(false);
+  const [visualAuto, setVisualAuto] = useState(false);
+  const [visualCue, setVisualCue] = useState(null);
+  const [videoRec, setVideoRec] = useState(false);
+  const autoRef = useRef(false);
+  const directorRef = useRef(new Director());
+  const plansRef = useRef({});      // trackId -> plan, "pending" or "failed"
+  const cueKeyRef = useRef("");     // which cue the hint is showing
+  const wavesRef = useRef({});
+  const videoRecRef = useRef(null); // { recorder, chunks }
   const [health, setHealth] = useState(null);
   const [sessionReady, setSessionReady] = useState(false);
   const [search, setSearch] = useState("");
@@ -191,12 +202,53 @@ export default function App() {
     return () => query.removeEventListener?.("change", onChange);
   }, []);
 
+  // The frame loop reads deck waveforms without re-rendering anything.
+  useEffect(() => { wavesRef.current = waves; }, [waves]);
+
+  // Fetch a track's visual plan once; the backend builds and saves it.
+  const requestPlan = useCallback((trackId) => {
+    if (!trackId || plansRef.current[trackId]) return;
+    plansRef.current[trackId] = "pending";
+    api(`/visualplan/${trackId}`)
+      .then((plan) => { plansRef.current[trackId] = plan; })
+      .catch(() => { plansRef.current[trackId] = "failed"; });
+  }, []);
+
+  // Runs before every visuals frame: publish the mix state the presets read,
+  // then let the director follow the lead deck's plan. Until a plan arrives
+  // (or if it can't be had) AUTO changes the visual every 16 bars instead.
+  const onVisualFrame = useCallback((v) => {
+    const crossed = updateMix({
+      decks: decksRef.current, gains: gainsRef.current, waves: wavesRef.current,
+    });
+    const auto = autoRef.current;
+    const trackId = lead.trackId;
+    const stored = trackId ? plansRef.current[trackId] : null;
+    const plan = auto && stored?.cues ? stored : null;
+    const change = directorRef.current.update({ plan, trackId, pos: lead.pos });
+    if (!auto) return;
+    if (trackId && !stored) requestPlan(trackId);
+    if (change) {
+      if (!v.loadByName(change.preset, change.blend)) v.loadRandom(change.blend);
+    } else if (!plan && crossed) {
+      v.loadRandom(2.0);
+    }
+    const index = plan ? cueIndex(plan.cues, lead.pos) : -1;
+    const key = index >= 0 ? `${trackId}:${index}` : "";
+    if (key !== cueKeyRef.current) {
+      cueKeyRef.current = key;
+      const cue = index >= 0 ? plan.cues[index] : null;
+      setVisualCue(cue ? { label: cue.label, preset: cue.preset, why: cue.why, source: cue.by || plan.source } : null);
+    }
+  }, [requestPlan]);
+
   // The canvas remounts when focus mode moves it above the decks.
   useEffect(() => {
     if (!visualOn || !canvasRef.current) return;
     let cancelled = false;
     visualsRef.current?.destroy();
     const next = new Visuals(canvasRef.current);
+    next.onFrame = onVisualFrame;
     visualsRef.current = next;
     next.init(ctxRef.current, masterRef.current)
       .then(() => { if (!cancelled) next.start(); })
@@ -398,6 +450,7 @@ export default function App() {
   const toggleVisuals = async () => {
     if (!ready || !canvasRef.current) return;
     if (visualOn) {
+      stopVideoRec();
       visualsRef.current?.stop();
       setVisualOn(false);
       return;
@@ -405,6 +458,7 @@ export default function App() {
     setVisualBusy(true);
     try {
       if (!visualsRef.current) visualsRef.current = new Visuals(canvasRef.current);
+      visualsRef.current.onFrame = onVisualFrame;
       await visualsRef.current.init(ctxRef.current, masterRef.current);
       visualsRef.current.start();
       setVisualOn(true);
@@ -414,7 +468,83 @@ export default function App() {
     setVisualBusy(false);
   };
 
-  const nextVisual = () => visualsRef.current?.loadRandom(2.0);
+  // Picking a visual by hand takes over from AUTO.
+  const setAuto = (on) => {
+    autoRef.current = on;
+    setVisualAuto(on);
+    if (!on) { cueKeyRef.current = ""; setVisualCue(null); }
+  };
+
+  const nextVisual = () => { setAuto(false); visualsRef.current?.loadRandom(2.0); };
+
+  const signalVisual = () => { setAuto(false); visualsRef.current?.loadSignal(1.5); };
+
+  const toggleVisualAuto = () => {
+    const on = !autoRef.current;
+    setAuto(on);
+    // Ask for both decks' plans now, so a mix into the other deck has one ready.
+    if (on) for (const d of decksRef.current || []) requestPlan(d?.trackId);
+  };
+
+  const fullscreenVisual = async () => {
+    const canvas = canvasRef.current;
+    if (!canvas?.requestFullscreen) return;
+    try {
+      await canvas.requestFullscreen();
+      visualsRef.current?.resize();
+    } catch (e) {
+      setError(`Full screen unavailable: ${String(e)}`);
+    }
+  };
+
+  // Back from full screen, the canvas shrinks again; match the renderer to it.
+  useEffect(() => {
+    const onChange = () => visualsRef.current?.resize();
+    document.addEventListener("fullscreenchange", onChange);
+    return () => document.removeEventListener("fullscreenchange", onChange);
+  }, []);
+
+  // Record the visuals with the master mix as one video file.
+  const stopVideoRec = () => {
+    const rec = videoRecRef.current;
+    if (rec?.recorder.state === "recording") rec.recorder.stop();
+  };
+
+  const toggleVideoRec = () => {
+    if (videoRecRef.current?.recorder.state === "recording") { stopVideoRec(); return; }
+    const canvas = canvasRef.current;
+    if (!canvas?.captureStream || typeof MediaRecorder === "undefined") {
+      setError("This browser cannot record video from the visuals.");
+      return;
+    }
+    const stream = canvas.captureStream(30);
+    for (const track of recorderRef.current?.dest.stream.getAudioTracks() || []) stream.addTrack(track);
+    const mime = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"]
+      .find((m) => MediaRecorder.isTypeSupported(m)) || "";
+    let recorder;
+    try {
+      recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+    } catch (e) {
+      setError(`Video recording failed: ${String(e)}`);
+      return;
+    }
+    const rec = { recorder, chunks: [] };
+    recorder.ondataavailable = (e) => { if (e.data.size) rec.chunks.push(e.data); };
+    recorder.onstop = () => {
+      // Stop only the canvas track; the audio tracks belong to the mix recorder.
+      for (const t of stream.getVideoTracks()) t.stop();
+      videoRecRef.current = null;
+      setVideoRec(false);
+      const blob = new Blob(rec.chunks, { type: mime || "video/webm" });
+      if (blob.size) {
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        downloadBlob(blob, `mixintheroom-visuals-${stamp}.webm`);
+      }
+    };
+    recorder.start(1000);
+    videoRecRef.current = rec;
+    setVideoRec(true);
+  };
 
   // Restore a previous session once audio and the library are ready.
   useEffect(() => {
@@ -657,6 +787,8 @@ export default function App() {
   const utilityProps = {
     canvasRef, visualOn, visualBusy, ready,
     toggleVisuals, nextVisual, midi, connectMidi,
+    signalVisual, visualAuto, toggleVisualAuto, visualCue,
+    fullscreenVisual, videoRec, toggleVideoRec,
   };
   const keyA = analyses[0]?.camelot || null;
   const keyB = analyses[1]?.camelot || null;

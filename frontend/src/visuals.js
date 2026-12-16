@@ -1,6 +1,8 @@
 // Butterchurn (MilkDrop) visualizer manager. Loaded lazily so the heavy WebGL
 // code (and its `window` dependency) never runs until the user enables visuals.
 
+import { SIGNAL_NAME, followsSound, makeSignalPreset, tuned } from "./signalPreset.js";
+
 export class Visuals {
   constructor(canvas) {
     this.canvas = canvas;
@@ -10,6 +12,8 @@ export class Visuals {
     this.presetIndex = 0;
     this.raf = null;
     this.running = false;
+    this.current = "";   // name of the preset on screen
+    this.onFrame = null; // called before each render (mix state, director)
     this._onResize = () => this.resize();
   }
 
@@ -29,7 +33,8 @@ export class Visuals {
           ? presetsLib.default.getPresets()
           : {};
     this.presets = presets;
-    this.keys = Object.keys(presets);
+    // Presets measured as not following the beat stay out of the rotation.
+    this.keys = Object.keys(presets).filter(followsSound);
 
     const ratio = Math.min(window.devicePixelRatio || 1, 1);
     this.viz = butterchurn.createVisualizer(ctx, this.canvas, {
@@ -38,7 +43,7 @@ export class Visuals {
       pixelRatio: ratio,
     });
     this.connect(audioNode);
-    this.loadRandom(0);
+    this.loadSignal(0);
     window.addEventListener("resize", this._onResize);
     return true;
   }
@@ -49,11 +54,34 @@ export class Visuals {
     }
   }
 
+  // A random stock preset, other than the one showing, with the sound-driven
+  // parts grafted on where that measurably helps (signalPreset.js).
   loadRandom(blend = 2.0) {
     if (!this.viz || !this.keys.length) return;
-    const i = Math.floor(Math.random() * this.keys.length);
+    let i = Math.floor(Math.random() * this.keys.length);
+    if (this.keys[i] === this.current && this.keys.length > 1) i = (i + 1) % this.keys.length;
     this.presetIndex = i;
-    this.viz.loadPreset(this.presets[this.keys[i]], blend);
+    this.loadByName(this.keys[i], blend);
+  }
+
+  // Load a stock preset by its catalogue name. False if it isn't available.
+  loadByName(name, blend = 2.0) {
+    const stock = this.presets[name];
+    if (!this.viz || !stock) return false;
+    try {
+      this.viz.loadPreset(tuned(name, stock), blend);
+      this.current = name;
+      return true;
+    } catch {
+      return false; // a preset that fails to compile keeps the current one
+    }
+  }
+
+  // The house preset: live waveform, spectrum ring and kick pulse.
+  loadSignal(blend = 2.0) {
+    if (!this.viz) return;
+    this.viz.loadPreset(makeSignalPreset(), blend);
+    this.current = SIGNAL_NAME;
   }
 
   resize() {
@@ -73,6 +101,7 @@ export class Visuals {
     const loop = () => {
       if (!this.running) return;
       this.raf = requestAnimationFrame(loop);
+      try { this.onFrame?.(this); } catch { /* the picture keeps running */ }
       try { this.viz.render(); } catch { /* transient GPU/preset errors */ }
     };
     loop();

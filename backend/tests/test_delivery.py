@@ -6,6 +6,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import soundfile as sf
@@ -112,6 +113,49 @@ class JobEventTests(_TempLibrary):
 
     def test_unknown_job_is_404(self):
         self.assertEqual(self.client.get("/api/jobs/nope/events").status_code, 404)
+
+
+class VisualPlanRouteTests(_TempLibrary):
+    SECTIONS = [
+        {"start": 0.0, "end": 20.0, "label": "intro", "energy": 0.2, "bass": 0.1, "bright": 0.5, "rise": 0.0},
+        {"start": 20.0, "end": 60.0, "label": "drop", "energy": 0.95, "bass": 0.9, "bright": 0.6, "rise": 0.0},
+    ]
+
+    def setUp(self):
+        super().setUp()
+        import director
+        import structure
+        self.director = director
+        director._asked.clear()
+        self.patches = [
+            mock.patch.object(structure, "sections", return_value=self.SECTIONS),
+            # No network in tests: Claude is reported unreachable, so the local plan is used.
+            mock.patch.object(director, "claude_choices",
+                              side_effect=director.Unavailable("offline")),
+            mock.patch("analysis.ensure_analysis", return_value={"bars": [0.0, 2.0]}),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        super().tearDown()
+
+    def test_plan_covers_the_track_and_is_saved(self):
+        self._wav()
+        response = self.client.get("/api/visualplan/t")
+        self.assertEqual(response.status_code, 200)
+        plan = response.json()
+        self.assertEqual(plan["trackId"], "t")
+        self.assertEqual(plan["source"], "local")
+        self.assertEqual(plan["reason"], "offline")
+        self.assertEqual(plan["cues"][0]["start"], 0.0)
+        self.assertEqual(plan["cues"][-1]["end"], 60.0)
+        self.assertTrue((library.LIBRARY / "t.visualplan.json").exists())
+
+    def test_unknown_track_is_404(self):
+        self.assertEqual(self.client.get("/api/visualplan/missing").status_code, 404)
 
 
 if __name__ == "__main__":

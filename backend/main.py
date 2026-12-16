@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 import analysis
 import db
+import director
 import harmonic
 import jobs
 import library
@@ -206,6 +207,30 @@ def get_waveform(track_id: str, request: Request):
     if _not_modified(request, etag):
         return Response(status_code=304, headers=headers)
     return JSONResponse({"waveform": analysis.waveform(path)}, headers=headers)
+
+
+@app.get("/api/visualplan/{track_id}")
+def get_visual_plan(track_id: str):
+    """Which visual plays over each part of the track (see director.py).
+
+    Built on first request and saved next to the audio: Claude's plan when it
+    can be reached, the local director's otherwise. Only asked for when the
+    visuals are on AUTO, so Claude is never called for tracks nobody watches.
+    """
+    try:
+        path = library.track_path(track_id)
+    except library.DownloadError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    track = library.get_track(track_id) or {"id": track_id}
+    try:
+        bars = analysis.ensure_analysis(path).get("bars")
+    except Exception:
+        bars = None  # structure falls back to fixed-length units
+    try:
+        plan = director.plan_for(path, track, bars)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Visual plan failed: {e}")
+    return {"trackId": track_id, **plan}
 
 
 @app.get("/api/audio/{track_id}")

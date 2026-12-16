@@ -16,6 +16,7 @@ from pydantic import BaseModel
 import analysis
 import db
 import director
+import structure
 import harmonic
 import jobs
 import library
@@ -124,18 +125,37 @@ log = logging.getLogger("dj")
 
 
 def _prepare(track_id: str) -> None:
-    """Warm the waveform and analysis caches so the first deck load is instant."""
+    """Warm every cache a deck load reads, so the first load is instant: the
+    waveform, the analysis, the song sections and a local visual plan."""
     try:
         path = library.track_path(track_id)
         analysis.waveform(path)
-        _record_analysis(track_id, path)
+        result = _record_analysis(track_id, path)
     except Exception as e:  # background work must never take the server down
         log.warning("Background analysis of %s failed: %s", track_id, e)
+        return
+    try:
+        track = library.get_track(track_id) or {"id": track_id}
+        # Free and local: Claude is only asked once the visuals go on AUTO.
+        director.plan_for(path, track, result.get("bars"), use_claude=False)
+    except Exception as e:
+        log.warning("Background structure of %s failed: %s", track_id, e)
+
+
+def _needs_prepare(track: dict) -> bool:
+    if not track.get("size"):
+        return False
+    if (track.get("analyzed_version") or 0) < analysis.ANALYSIS_VERSION:
+        return True
+    try:
+        return not library.track_path(track["id"]).with_suffix(".structure.json").exists()
+    except library.DownloadError:
+        return False
 
 
 def _backfill() -> None:
     for track in db.list_tracks(limit=100000):
-        if (track.get("analyzed_version") or 0) < analysis.ANALYSIS_VERSION and track.get("size"):
+        if _needs_prepare(track):
             _prepare(track["id"])
 
 
@@ -207,6 +227,24 @@ def get_waveform(track_id: str, request: Request):
     if _not_modified(request, etag):
         return Response(status_code=304, headers=headers)
     return JSONResponse({"waveform": analysis.waveform(path)}, headers=headers)
+
+
+@app.get("/api/sections/{track_id}")
+def get_sections(track_id: str):
+    """The track's parts in order (intro, build, drop, breakdown, groove,
+    outro) with their start and end in seconds. See structure.py."""
+    try:
+        path = library.track_path(track_id)
+    except library.DownloadError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    try:
+        bars = analysis.ensure_analysis(path).get("bars")
+    except Exception:
+        bars = None
+    try:
+        return {"trackId": track_id, "sections": structure.cached_sections(path, bars)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Structure failed: {e}")
 
 
 @app.get("/api/visualplan/{track_id}")

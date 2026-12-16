@@ -157,6 +157,13 @@ class VisualPlanRouteTests(_TempLibrary):
     def test_unknown_track_is_404(self):
         self.assertEqual(self.client.get("/api/visualplan/missing").status_code, 404)
 
+    def test_sections_route(self):
+        self._wav()
+        response = self.client.get("/api/sections/t")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([s["label"] for s in response.json()["sections"]], ["intro", "drop"])
+        self.assertEqual(self.client.get("/api/sections/missing").status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

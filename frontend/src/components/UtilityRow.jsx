@@ -14,6 +14,8 @@ export default function UtilityRow({
   fullscreenVisual,
   videoRec,
   toggleVideoRec,
+  videoTitle,
+  toggleVideoTitle,
   midi,
   connectMidi,
   focusMode = false,
@@ -34,7 +36,11 @@ export default function UtilityRow({
           <button onClick={nextVisual} disabled={!visualOn} title="Random MilkDrop preset, with the live waveform and bass push added">NEXT VISUAL</button>
           <button className={visualAuto ? "on" : ""} onClick={toggleVisualAuto} disabled={!visualOn} aria-pressed={visualAuto} title="Let the visuals follow the song: a planned visual for each part of the track, or a change every 16 bars until its plan is ready">AUTO</button>
           <button onClick={fullscreenVisual} disabled={!visualOn} title="Show the visuals full screen (Esc to leave)">FULL SCREEN</button>
-          <button className={videoRec ? "on" : ""} onClick={toggleVideoRec} disabled={!visualOn} aria-pressed={videoRec} title="Record the visuals with the master mix as a video file">{videoRec ? "STOP VIDEO" : "REC VIDEO"}</button>
+          <button className={videoRec ? "on" : ""} onClick={toggleVideoRec} disabled={!visualOn} aria-pressed={videoRec} title="Record the visuals with the master mix as a 1080p video file">{videoRec ? "STOP VIDEO" : "REC VIDEO"}</button>
+          <label className="video-title" title="Show the playing track's title along the bottom of the recorded video">
+            <input type="checkbox" checked={!!videoTitle} onChange={toggleVideoTitle} disabled={!visualOn} />
+            TITLE
+          </label>
           {visualAuto && visualCue ? (
             <span className="hint" title={`${visualCue.preset}${visualCue.why ? ` (${visualCue.why})` : ""}`}>
               {visualCue.source === "claude" ? "Directed by Claude" : "Directed locally"}: {visualCue.label}
@@ -43,7 +49,7 @@ export default function UtilityRow({
             <span className="hint">Driven by the live sound, the beat grid, both decks, stems and key</span>
           )}
         </div>
-        <canvas ref={canvasRef} className="visual-canvas" aria-label="Audio-reactive visuals" />
+        <canvas ref={canvasRef} className={`visual-canvas ${videoRec ? "recording" : ""}`} aria-label="Audio-reactive visuals" />
       </section>
 
       {!focusMode && <section className="midi">

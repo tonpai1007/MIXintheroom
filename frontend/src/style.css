@@ -1500,3 +1500,40 @@ input[type="range"]:disabled { opacity: 0.3; cursor: not-allowed; }
   .vibe { display: none; }
 }
 
+
+/* Hot cues placed at the song's parts take that part's colour. */
+.hotcues button.set[data-part="drop"] { color: rgb(255, 45, 149); border-color: rgb(255 45 149 / 0.8); }
+.hotcues button.set[data-part="build"] { color: rgb(255, 184, 77); border-color: rgb(255 184 77 / 0.75); box-shadow: inset 0 0 12px rgb(255 184 77 / 0.16); }
+.hotcues button.set[data-part="breakdown"] { color: rgb(80, 150, 255); border-color: rgb(80 150 255 / 0.75); box-shadow: inset 0 0 12px rgb(80 150 255 / 0.18); }
+.hotcues button.set[data-part="groove"] { color: rgb(160, 140, 255); border-color: rgb(132 104 255 / 0.75); box-shadow: inset 0 0 12px rgb(132 104 255 / 0.18); }
+.hotcues button.set[data-part="outro"],
+.hotcues button.set[data-part="intro"] { color: var(--muted); border-color: rgb(139 156 194 / 0.6); box-shadow: none; }
+
+/* Where to bring this deck in over the playing one. */
+.mix-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  padding: 0 0 7px;
+  font: 10.5px var(--mono);
+  color: var(--muted);
+}
+.mix-hint b { color: rgb(120, 245, 255); font-weight: 700; }
+.mix-hint b.drop { color: rgb(255, 45, 149); }
+.mix-hint .keys { padding: 0 6px; border: 1px solid currentColor; letter-spacing: 0.08em; text-transform: uppercase; font-size: 9.5px; }
+.mix-hint .keys.match { color: var(--ok); }
+.mix-hint .keys.clash { color: rgb(255, 184, 77); }
+
+/* While recording, the visuals render at 1920x1080: fill the box, don't stretch. */
+.visual-canvas.recording { object-fit: cover; }
+.video-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font: 10.5px var(--mono);
+  letter-spacing: 0.12em;
+  color: var(--muted);
+  cursor: pointer;
+}
+.video-title input { accent-color: var(--accent2); margin: 0; }

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from "react";
+import { SECTION_COLORS, sectionAt } from "../sections.js";
 
 const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 
@@ -27,11 +28,53 @@ const columnValue = (values, col, cols) => {
   return v;
 };
 
-function renderStatic(w, h, dpr, bands, beats, duration) {
+// The song's parts behind the bars: a faint wash, a solid strip along the
+// bottom, and the part's name where there is room to read it.
+function drawSections(ctx, w, h, dpr, sections, duration) {
+  const strip = Math.round(3 * dpr);
+  ctx.font = `600 ${Math.round(9 * dpr)}px ui-monospace, monospace`;
+  ctx.textBaseline = "top";
+  for (const s of sections) {
+    const x0 = Math.round((s.start / duration) * w);
+    const x1 = Math.round((s.end / duration) * w);
+    if (x1 <= x0) continue;
+    const color = SECTION_COLORS[s.label] || SECTION_COLORS.groove;
+    ctx.globalAlpha = 0.1;
+    ctx.fillStyle = color;
+    ctx.fillRect(x0, 0, x1 - x0, h);
+    ctx.globalAlpha = 0.9;
+    ctx.fillRect(x0, h - strip, Math.max(1, x1 - x0 - dpr), strip);
+    if (x1 - x0 >= 44 * dpr) {
+      ctx.globalAlpha = 0.85;
+      ctx.fillText(s.label.toUpperCase(), x0 + 4 * dpr, 3 * dpr);
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+// Suggested moments from the other deck (mix hints): a dashed line and a tag.
+function drawMarks(ctx, w, h, dpr, marks, duration) {
+  ctx.font = `700 ${Math.round(9 * dpr)}px ui-monospace, monospace`;
+  ctx.textBaseline = "bottom";
+  for (const m of marks) {
+    const x = Math.round((m.at / duration) * w);
+    ctx.fillStyle = m.color || "#ffffff";
+    for (let y = 0; y < h; y += 6 * dpr) ctx.fillRect(x, y, Math.max(1, dpr), 3 * dpr);
+    const text = m.tag;
+    const tw = ctx.measureText(text).width + 6 * dpr;
+    const tx = Math.min(w - tw, x + 2 * dpr);
+    ctx.fillRect(tx, h - 16 * dpr, tw, 12 * dpr);
+    ctx.fillStyle = "#05060d";
+    ctx.fillText(text, tx + 3 * dpr, h - 5 * dpr);
+  }
+}
+
+function renderStatic(w, h, dpr, bands, beats, duration, sections, marks) {
   const layer = document.createElement("canvas");
   layer.width = w;
   layer.height = h;
   const ctx = layer.getContext("2d");
+  if (sections?.length && duration) drawSections(ctx, w, h, dpr, sections, duration);
   const step = Math.max(1, Math.round(dpr)); // one CSS pixel per column
   const cols = Math.floor(w / step);
   const mid = h / 2;
@@ -52,10 +95,11 @@ function renderStatic(w, h, dpr, bands, beats, duration) {
       ctx.fillRect(Math.round((beats[i] / duration) * w), 0, Math.max(1, Math.round(dpr / 2)), h);
     }
   }
+  if (marks?.length && duration) drawMarks(ctx, w, h, dpr, marks, duration);
   return layer;
 }
 
-export default function Waveform({ peaks, position, duration, beats, onSeek, label = "Track position", disabled = false }) {
+export default function Waveform({ peaks, position, duration, beats, sections, marks, onSeek, label = "Track position", disabled = false }) {
   const ref = useRef(null);
   const cache = useRef(null);
   useEffect(() => {
@@ -74,8 +118,11 @@ export default function Waveform({ peaks, position, duration, beats, onSeek, lab
     // The bars only change with the track or the canvas size; the playhead
     // moves many times a second, so keep the bars in an offscreen layer.
     const k = cache.current;
-    if (!k || k.peaks !== peaks || k.beats !== beats || k.duration !== duration || k.w !== w || k.h !== h) {
-      cache.current = { peaks, beats, duration, w, h, layer: renderStatic(w, h, dpr, bands, beats, duration) };
+    const markKey = marks?.map((m) => `${m.tag}@${m.at.toFixed(2)}`).join("|") || "";
+    if (!k || k.peaks !== peaks || k.beats !== beats || k.duration !== duration || k.w !== w || k.h !== h
+        || k.sections !== sections || k.markKey !== markKey) {
+      cache.current = { peaks, beats, duration, w, h, sections, markKey,
+        layer: renderStatic(w, h, dpr, bands, beats, duration, sections, marks) };
     }
     ctx.drawImage(cache.current.layer, 0, 0);
     if (duration) {
@@ -85,7 +132,8 @@ export default function Waveform({ peaks, position, duration, beats, onSeek, lab
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(x - dpr, 0, dpr * 2, h);
     }
-  }, [peaks, position, duration, beats]);
+  }, [peaks, position, duration, beats, sections, marks]);
+  const part = sectionAt(sections, position);
   return (
     <canvas
       ref={ref}
@@ -97,7 +145,7 @@ export default function Waveform({ peaks, position, duration, beats, onSeek, lab
       aria-valuemin={0}
       aria-valuemax={Math.round(duration)}
       aria-valuenow={Math.round(position)}
-      aria-valuetext={`${clock(position)} of ${clock(duration)}`}
+      aria-valuetext={`${clock(position)} of ${clock(duration)}${part ? `, ${part.label}` : ""}`}
       onClick={(e) => {
         if (disabled) return;
         const r = e.currentTarget.getBoundingClientRect();

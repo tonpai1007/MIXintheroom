@@ -13,7 +13,9 @@ export class Visuals {
     this.raf = null;
     this.running = false;
     this.current = "";   // name of the preset on screen
-    this.onFrame = null; // called before each render (mix state, director)
+    this.onFrame = null;     // called before each render (mix state, director)
+    this.afterRender = null; // called right after each render (video recording)
+    this.fixedSize = null;   // [w, h] to render at regardless of the canvas size
     this._onResize = () => this.resize();
   }
 
@@ -84,11 +86,20 @@ export class Visuals {
     this.current = SIGNAL_NAME;
   }
 
+  // Render at a fixed size (e.g. 1920x1080 while recording video), or pass
+  // null to follow the canvas's size on screen again.
+  setFixedSize(size) {
+    this.fixedSize = size;
+    this.resize();
+  }
+
   resize() {
     if (!this.viz) return;
     const ratio = Math.min(window.devicePixelRatio || 1, 1);
-    const w = Math.max(1, Math.floor(this.canvas.clientWidth * ratio));
-    const h = Math.max(1, Math.floor(this.canvas.clientHeight * ratio));
+    const [w, h] = this.fixedSize || [
+      Math.max(1, Math.floor(this.canvas.clientWidth * ratio)),
+      Math.max(1, Math.floor(this.canvas.clientHeight * ratio)),
+    ];
     this.canvas.width = w;
     this.canvas.height = h;
     try { this.viz.setRendererSize(w, h); } catch { /* ignore */ }
@@ -103,6 +114,8 @@ export class Visuals {
       this.raf = requestAnimationFrame(loop);
       try { this.onFrame?.(this); } catch { /* the picture keeps running */ }
       try { this.viz.render(); } catch { /* transient GPU/preset errors */ }
+      // WebGL clears the picture once it is on screen, so copy it right away.
+      try { this.afterRender?.(this.canvas); } catch { /* recording only */ }
     };
     loop();
   }

@@ -6,6 +6,7 @@ it: intro, build, drop, breakdown, groove or outro. Everything is relative to
 the track itself, so a quiet acoustic song and a loud club track both get a
 full range of sections.
 """
+import json
 from pathlib import Path
 
 import numpy as np
@@ -169,3 +170,22 @@ def sections(path: Path, bars: list[float] | None = None) -> list[dict]:
             "rise": round(float(energy[-third:].mean() - energy[:third].mean()), 3),
         })
     return label(raw)
+
+
+def cached_sections(path: Path, bars: list[float] | None = None) -> list[dict]:
+    """sections(), saved next to the audio and remade when the audio changes."""
+    cache = path.with_suffix(".structure.json")
+    stamp = path.stat().st_mtime_ns
+    try:
+        saved = json.loads(cache.read_text(encoding="utf-8"))
+        if saved.get("version") == STRUCTURE_VERSION and saved.get("mtime") == stamp:
+            return saved["sections"]
+    except (OSError, json.JSONDecodeError, KeyError):
+        pass
+    result = sections(path, bars)
+    try:
+        cache.write_text(json.dumps({"version": STRUCTURE_VERSION, "mtime": stamp,
+                                     "sections": result}), encoding="utf-8")
+    except OSError:
+        pass
+    return result

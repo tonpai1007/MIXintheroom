@@ -6,6 +6,7 @@ import { loadState, patchState, hydrateState } from "./persistence.js";
 import { Visuals } from "./visuals.js";
 import { Director, cueIndex } from "./director.js";
 import { updateMix, lead } from "./mixState.js";
+import { autoCues, mixPoints } from "./sections.js";
 import { startCyberTheme } from "./cyber.js";
 import LibraryPanel from "./components/LibraryPanel.jsx";
 import DeckView from "./components/DeckView.jsx";
@@ -121,6 +122,7 @@ export default function App() {
   const [analyses, setAnalyses] = useState({});
   const [waves, setWaves] = useState({});
   const [cues, setCues] = useState([{}, {}]);
+  const [sections, setSections] = useState([null, null]); // per deck, from /api/sections
   const [slices, setSlices] = useState([]);
   const [stemNames, setStemNames] = useState([[], []]);
   const [stemMix, setStemMix] = useState([{}, {}]);
@@ -143,6 +145,7 @@ export default function App() {
   const [visualAuto, setVisualAuto] = useState(false);
   const [visualCue, setVisualCue] = useState(null);
   const [videoRec, setVideoRec] = useState(false);
+  const [videoTitle, setVideoTitle] = useState(() => loadState().videoTitle ?? true);
   const autoRef = useRef(false);
   const directorRef = useRef(new Director());
   const plansRef = useRef({});      // trackId -> plan, "pending" or "failed"
@@ -246,6 +249,7 @@ export default function App() {
   useEffect(() => {
     if (!visualOn || !canvasRef.current) return;
     let cancelled = false;
+    stopVideoRec(); // the recording is tied to the canvas being replaced
     visualsRef.current?.destroy();
     const next = new Visuals(canvasRef.current);
     next.onFrame = onVisualFrame;
@@ -504,35 +508,77 @@ export default function App() {
     return () => document.removeEventListener("fullscreenchange", onChange);
   }, []);
 
-  // Record the visuals with the master mix as one video file.
+  // Record the visuals with the master mix as one 1080p video file. While
+  // recording, the visuals render at 1920x1080 whatever their size on screen,
+  // and each frame is copied onto a recording canvas with, optionally, the
+  // playing track's title along the bottom.
+  const VIDEO_W = 1920, VIDEO_H = 1080;
+
   const stopVideoRec = () => {
     const rec = videoRecRef.current;
     if (rec?.recorder.state === "recording") rec.recorder.stop();
   };
 
+  const toggleVideoTitle = () => {
+    setVideoTitle((on) => {
+      patchState({ videoTitle: !on });
+      if (videoRecRef.current) videoRecRef.current.title = !on;
+      return !on;
+    });
+  };
+
+  const drawVideoFrame = (rec, source) => {
+    const g = rec.ctx;
+    g.drawImage(source, 0, 0, VIDEO_W, VIDEO_H);
+    if (!rec.title) return;
+    const deck = lead.deck >= 0 ? decksRef.current?.[lead.deck] : null;
+    const title = deck?.title;
+    if (!title) return;
+    const shade = g.createLinearGradient(0, VIDEO_H - 190, 0, VIDEO_H);
+    shade.addColorStop(0, "rgba(3, 4, 10, 0)");
+    shade.addColorStop(1, "rgba(3, 4, 10, 0.72)");
+    g.fillStyle = shade;
+    g.fillRect(0, VIDEO_H - 190, VIDEO_W, 190);
+    g.textBaseline = "alphabetic";
+    g.fillStyle = lead.deck === 0 ? "rgb(255, 45, 149)" : "rgb(0, 240, 255)";
+    g.font = "700 26px ui-monospace, Consolas, monospace";
+    g.fillText(`DECK ${lead.deck === 0 ? "A" : "B"}`, 72, VIDEO_H - 118);
+    g.fillStyle = "#ffffff";
+    g.font = "700 52px system-ui, Segoe UI, sans-serif";
+    let text = title;
+    while (text.length > 4 && g.measureText(text).width > VIDEO_W - 144) text = `${text.slice(0, -2).trimEnd()}…`;
+    g.fillText(text, 72, VIDEO_H - 62);
+  };
+
   const toggleVideoRec = () => {
     if (videoRecRef.current?.recorder.state === "recording") { stopVideoRec(); return; }
-    const canvas = canvasRef.current;
-    if (!canvas?.captureStream || typeof MediaRecorder === "undefined") {
+    const visuals = visualsRef.current;
+    const out = document.createElement("canvas");
+    if (!visuals || !out.captureStream || typeof MediaRecorder === "undefined") {
       setError("This browser cannot record video from the visuals.");
       return;
     }
-    const stream = canvas.captureStream(30);
+    out.width = VIDEO_W; out.height = VIDEO_H;
+    const stream = out.captureStream(30);
     for (const track of recorderRef.current?.dest.stream.getAudioTracks() || []) stream.addTrack(track);
     const mime = ["video/webm;codecs=vp9,opus", "video/webm;codecs=vp8,opus", "video/webm"]
       .find((m) => MediaRecorder.isTypeSupported(m)) || "";
     let recorder;
     try {
-      recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+      recorder = new MediaRecorder(stream, { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: 8_000_000 });
     } catch (e) {
       setError(`Video recording failed: ${String(e)}`);
       return;
     }
-    const rec = { recorder, chunks: [] };
+    const rec = { recorder, chunks: [], ctx: out.getContext("2d"), title: videoTitle };
     recorder.ondataavailable = (e) => { if (e.data.size) rec.chunks.push(e.data); };
     recorder.onstop = () => {
       // Stop only the canvas track; the audio tracks belong to the mix recorder.
       for (const t of stream.getVideoTracks()) t.stop();
+      if (visualsRef.current) {
+        visualsRef.current.afterRender = null;
+        visualsRef.current.setFixedSize(null);
+      }
       videoRecRef.current = null;
       setVideoRec(false);
       const blob = new Blob(rec.chunks, { type: mime || "video/webm" });
@@ -541,6 +587,8 @@ export default function App() {
         downloadBlob(blob, `mixintheroom-visuals-${stamp}.webm`);
       }
     };
+    visuals.setFixedSize([VIDEO_W, VIDEO_H]);
+    visuals.afterRender = (source) => drawVideoFrame(rec, source);
     recorder.start(1000);
     videoRecRef.current = rec;
     setVideoRec(true);
@@ -608,6 +656,18 @@ export default function App() {
       api(`/waveform/${track.id}`).then((w) =>
         setWaves((s) => ({ ...s, [deckIndex]: w.waveform }))
       ).catch(() => {});
+
+      // The song's parts: drawn on the waveform, and the hot cues of a track
+      // that has none of its own yet. Saved cues are never replaced.
+      setSections((s) => s.map((x, i) => (i === deckIndex ? null : x)));
+      api(`/sections/${track.id}`).then(({ sections: parts }) => {
+        if (deck.trackId !== track.id) return; // another track was loaded meanwhile
+        setSections((s) => s.map((x, i) => (i === deckIndex ? parts : x)));
+        if (!Object.keys(savedCues).length) {
+          const fresh = autoCues(parts);
+          setCues((prev) => prev.map((c, i) => (i === deckIndex && !Object.keys(c).length ? fresh : c)));
+        }
+      }).catch(() => {});
 
       // Restore an isolated stem if one was saved for this track.
       const savedStem = (saved.stems || {})[track.id];
@@ -788,7 +848,7 @@ export default function App() {
     canvasRef, visualOn, visualBusy, ready,
     toggleVisuals, nextVisual, midi, connectMidi,
     signalVisual, visualAuto, toggleVisualAuto, visualCue,
-    fullscreenVisual, videoRec, toggleVideoRec,
+    fullscreenVisual, videoRec, toggleVideoRec, videoTitle, toggleVideoTitle,
   };
   const keyA = analyses[0]?.camelot || null;
   const keyB = analyses[1]?.camelot || null;
@@ -873,6 +933,44 @@ export default function App() {
     },
   })), []);
 
+  // Where to bring the waiting deck in over the playing one: its key fit,
+  // when the playing track's outro starts, and when to press play so the
+  // waiting track's first drop lands there. Marked on the playing waveform.
+  // Which decks are playing, however they were started (buttons, MIDI,
+  // AutoMix). Checked twice a second; only a change re-renders.
+  const [playingKey, setPlayingKey] = useState("");
+  useEffect(() => {
+    const id = setInterval(() => {
+      const key = (decksRef.current || []).map((d) => (d?.playing ? 1 : 0)).join("");
+      setPlayingKey((k) => (k === key ? k : key));
+    }, 500);
+    return () => clearInterval(id);
+  }, []);
+
+  const mixHints = useMemo(() => {
+    const decks = decksRef.current;
+    const none = [null, null];
+    if (!decks) return { hints: none, marks: none };
+    const playing = [0, 1].filter((i) => decks[i]?.playing);
+    if (playing.length !== 1) return { hints: none, marks: none };
+    const li = playing[0], ni = 1 - li;
+    const L = decks[li], N = decks[ni];
+    if (!N?.buffer || !sections[li]) return { hints: none, marks: none };
+    const p = mixPoints({
+      lead: { sections: sections[li], pos: L.position(), rate: L.rate, camelot: analyses[li]?.camelot },
+      next: { sections: sections[ni], rate: N.rate, camelot: analyses[ni]?.camelot },
+    });
+    const name = ni === 0 ? "A" : "B";
+    const marks = [];
+    if (p.blendAt != null) marks.push({ at: p.blendAt, tag: `${name} IN`, color: "rgb(120, 245, 255)" });
+    if (p.dropAt != null) marks.push({ at: p.dropAt, tag: `${name} DROP`, color: "rgb(255, 45, 149)" });
+    if (p.blendAt == null && p.dropAt == null && !p.keys) return { hints: none, marks: none };
+    const hints = [null, null], allMarks = [null, null];
+    hints[ni] = { ...p, leadName: li === 0 ? "A" : "B" };
+    allMarks[li] = marks;
+    return { hints, marks: allMarks };
+  }, [deckState, playingKey, sections, analyses]);
+
   const deckView = (i) => (
     <DeckView
       key={i}
@@ -885,6 +983,9 @@ export default function App() {
       eq={eqs[i]}
       autoMixTo={autoMixTo}
       hotCues={cues[i]}
+      sections={sections[i]}
+      marks={mixHints.marks[i]}
+      mixHint={mixHints.hints[i]}
       separating={separating[i]}
       stemNames={stemNames[i]}
       stemMix={stemMix[i]}

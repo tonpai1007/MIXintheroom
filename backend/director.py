@@ -38,7 +38,8 @@ LIMITS = {
 _NEUTRAL = {"intensity": 1.0, "zoom": 0.0, "spin": 0.0, "warp": 0.0}
 
 # Reasons Claude wasn't used that may not hold next time.
-RETRYABLE = {"sdk-missing", "no-credentials", "offline", "rate-limited", "api-error"}
+# "not-asked" is a plan made in the background, before anyone watched the track.
+RETRYABLE = {"sdk-missing", "no-credentials", "offline", "rate-limited", "api-error", "not-asked"}
 
 _HUES = ["red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink"]
 
@@ -353,16 +354,23 @@ _plan_locks: dict[str, threading.Lock] = {}
 _plan_locks_guard = threading.Lock()
 
 
-def plan_for(path: Path, track: dict, bars: list[float] | None = None) -> dict:
+def plan_for(path: Path, track: dict, bars: list[float] | None = None,
+             use_claude: bool = True) -> dict:
     """The saved plan for a track; see _plan_for. One build per track at a time,
-    so two decks asking at once share one Claude call."""
+    so two decks asking at once share one Claude call.
+
+    With use_claude=False (background preparation after a download) a missing
+    plan is made locally for free and any saved plan is returned as it is;
+    Claude is only asked once somebody actually puts the visuals on AUTO.
+    """
     with _plan_locks_guard:
         lock = _plan_locks.setdefault(str(path), threading.Lock())
     with lock:
-        return _plan_for(path, track, bars)
+        return _plan_for(path, track, bars, use_claude)
 
 
-def _plan_for(path: Path, track: dict, bars: list[float] | None = None) -> dict:
+def _plan_for(path: Path, track: dict, bars: list[float] | None = None,
+              use_claude: bool = True) -> dict:
     """The saved plan for a track's audio file, made (and saved) if needed.
 
     A locally made plan is upgraded to Claude's the next time the track is
@@ -378,13 +386,15 @@ def _plan_for(path: Path, track: dict, bars: list[float] | None = None) -> dict:
     current = (saved and saved.get("version") == PLAN_VERSION
                and saved.get("structure_version") == structure.STRUCTURE_VERSION)
     key = str(path)
-    if current and not (saved["source"] == "local" and saved["reason"] in RETRYABLE
-                        and key not in _asked):
+    if current and (not use_claude or not (saved["source"] == "local"
+                                           and saved["reason"] in RETRYABLE
+                                           and key not in _asked)):
         return saved
-    sections = saved["sections"] if current else structure.sections(path, bars)
-    _asked.add(key)
+    sections = saved["sections"] if current else structure.cached_sections(path, bars)
+    if use_claude:
+        _asked.add(key)
     plan = {
-        **make_plan(track, sections),
+        **make_plan(track, sections, use_claude=use_claude),
         "structure_version": structure.STRUCTURE_VERSION,
         "sections": sections,
     }

@@ -1,7 +1,14 @@
 import React, { useState } from "react";
 import LiveWave from "./LiveWave.jsx";
 
-function DeckView({ index, deck, analysis, waveform, active, onActivate, onAnalyze, onSync, hotCues, setHotCues, onSeparate, separating, stemNames, stemMix, onStem, onStemVolume, eq, onEq, onRate, autoMixTo }) {
+const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+// The part of the song a hot cue sits at, when it sits at the start of one.
+const cuePart = (sections, t) =>
+  t == null ? null : sections?.find((s) => Math.abs(s.start - t) < 0.05)?.label || null;
+const SHORT = { intro: "INTRO", build: "BUILD", drop: "DROP", breakdown: "BRK", groove: "GRV", outro: "OUT" };
+
+function DeckView({ index, deck, analysis, waveform, active, onActivate, onAnalyze, onSync, hotCues, setHotCues, sections, marks, mixHint, onSeparate, separating, stemNames, stemMix, onStem, onStemVolume, eq, onEq, onRate, autoMixTo }) {
   const [, force] = useState(0);
   const [fx, setFx] = useState({ filter: 0, echo: 0 });
   const dur = deck.duration || analysis?.duration || 1;
@@ -30,11 +37,27 @@ function DeckView({ index, deck, analysis, waveform, active, onActivate, onAnaly
       {autoMixTo === index && (
         <div className="automix-cue">AUTOMIX → deck {index === 0 ? "B" : "A"}</div>
       )}
+      {mixHint && (
+        <div className="mix-hint" role="status">
+          <span className="group-label">MIX IN</span>
+          {mixHint.blendAt != null && (
+            <span>play at {mixHint.leadName} <b>{clock(mixHint.blendAt)}</b> (its outro)</span>
+          )}
+          {mixHint.dropAt != null && (
+            <span>or at {mixHint.leadName} <b className="drop">{clock(mixHint.dropAt)}</b> so this drop lands there</span>
+          )}
+          {mixHint.keys && (
+            <span className={`keys ${mixHint.keys}`}>{mixHint.keys === "match" ? "keys match" : "key clash"}</span>
+          )}
+        </div>
+      )}
       <LiveWave
         deck={deck}
         peaks={waveform}
         duration={dur}
         beats={analysis?.beats}
+        sections={sections}
+        marks={marks}
         label={`Deck ${index === 0 ? "A" : "B"} position`}
         disabled={!hasTrack}
         onSeek={(s) => { deck.seek(s); rerender(); }}
@@ -162,8 +185,10 @@ function DeckView({ index, deck, analysis, waveform, active, onActivate, onAnaly
           <button
             key={i}
             disabled={!hasTrack}
-            aria-label={`Hot cue ${i + 1}`}
+            aria-label={`Hot cue ${i + 1}${cuePart(sections, hotCues[i]) ? `, ${cuePart(sections, hotCues[i])}` : ""}`}
             className={hotCues[i] != null ? "set" : ""}
+            data-part={cuePart(sections, hotCues[i]) || undefined}
+            title={hotCues[i] != null ? `${cuePart(sections, hotCues[i]) || "Cue"} at ${clock(hotCues[i])}` : "Set a hot cue here"}
             onClick={(e) => {
               const next = { ...hotCues };
               if (e.shiftKey) { next[i] = deck.position(); }
@@ -172,7 +197,7 @@ function DeckView({ index, deck, analysis, waveform, active, onActivate, onAnaly
               setHotCues(next); rerender();
             }}
           >
-            {i + 1}{hotCues[i] != null ? ` ${hotCues[i].toFixed(1)}` : ""}
+            {i + 1}{hotCues[i] != null ? ` ${SHORT[cuePart(sections, hotCues[i])] || hotCues[i].toFixed(1)}` : ""}
           </button>
         ))}
       </div>

@@ -165,3 +165,34 @@ class ClaudeDirectorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BackgroundPlanTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "abc123.wav"
+        self.path.write_bytes(b"x")
+        director._asked.clear()
+        self.sections = mock.patch.object(director.structure, "cached_sections",
+                                          return_value=SECTIONS)
+        self.sections.start()
+
+    def tearDown(self):
+        self.sections.stop()
+        self.tmp.cleanup()
+
+    def test_background_plan_is_local_then_upgraded_on_request(self):
+        from unittest import mock
+        with mock.patch.object(director, "claude_choices") as claude:
+            first = director.plan_for(self.path, TRACK, use_claude=False)
+            again = director.plan_for(self.path, TRACK, use_claude=False)
+            claude.assert_not_called()
+            self.assertEqual((first["source"], first["reason"]), ("local", "not-asked"))
+            self.assertEqual(again, first)
+            claude.return_value = _answer(len(first["cues"]))
+            asked = director.plan_for(self.path, TRACK)
+        claude.assert_called_once()
+        self.assertEqual(asked["source"], "claude")

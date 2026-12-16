@@ -69,6 +69,22 @@ class BackgroundPrepareTests(unittest.TestCase):
         self.assertEqual(loaded.json()["camelot"], "8A")
         analyze.assert_called_once()
 
+    def test_download_also_finds_sections_and_a_free_local_plan(self):
+        import director
+        director._asked.clear()
+        with mock.patch.object(library, "download", self._download(_write_tone)), \
+             mock.patch.object(analysis, "analyze", return_value=dict(FAKE)), \
+             mock.patch.object(director, "claude_choices") as claude:
+            self.client.post("/api/download", json={"url": "https://x.test/1"})
+            sections = self.client.get("/api/sections/fresh").json()["sections"]
+            plan = self.client.get("/api/visualplan/fresh")
+        self.assertTrue((library.LIBRARY / "fresh.structure.json").exists())
+        self.assertEqual(sections[0]["start"], 0.0)
+        # The background plan never called Claude; asking for the plan on
+        # AUTO is what tries it.
+        self.assertEqual(claude.call_count, 1)
+        self.assertEqual(plan.status_code, 200)
+
     def test_unreadable_audio_does_not_fail_the_download(self):
         bad = lambda path: path.write_bytes(b"not audio")
         with mock.patch.object(library, "download", self._download(bad)):

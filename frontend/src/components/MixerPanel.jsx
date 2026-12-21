@@ -1,4 +1,19 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
+
+function phaseLabel(mixProgress) {
+  const phase = String(mixProgress?.phase || "").toLowerCase();
+  const style = String(mixProgress?.style || "").toLowerCase();
+  if (phase === "cue") return "CUE";
+  if (phase === "blend") return "BLEND";
+  if (phase === "swap") {
+    if (style === "vocal-swap") return "VOCAL SWAP";
+    if (style === "filter") return "FILTER SWEEP";
+    if (style === "smooth") return "GLIDE";
+    return "BASS SWAP";
+  }
+  if (phase === "finish") return "GLIDE";
+  return phase ? phase.toUpperCase() : "BLEND";
+}
 
 export default function MixerPanel({
   cross,
@@ -20,11 +35,52 @@ export default function MixerPanel({
   activeDeck,
   autoMixing,
   startAutoMix,
+  autoDj,
+  setAutoDj,
+  mixStyle,
+  setMixStyle,
   recBlob,
   exporting,
   downloadRecording,
   discardRecording,
+  meterTap = null,
+  mixProgress = null,
+  queuedTrack = null,
+  onSkipQueue = null,
 }) {
+  const mixMeterRef = useRef(null);
+  const kickMeterRef = useRef(null);
+
+  useEffect(() => {
+    const mixEl = mixMeterRef.current;
+    const kickEl = kickMeterRef.current;
+    if (!meterTap || typeof meterTap.getLevels !== "function") {
+      if (mixEl) mixEl.style.transform = "scaleX(0.05)";
+      if (kickEl) kickEl.style.transform = "scaleX(0.02)";
+      return;
+    }
+    let rafId = 0;
+    const tick = () => {
+      const levels = meterTap.getLevels();
+      const mix = Math.max(0.02, Math.min(1, Number(levels?.mix) || 0));
+      const kick = Math.max(0.02, Math.min(1, Number(levels?.kick) || 0));
+      if (mixMeterRef.current) {
+        mixMeterRef.current.style.transform = `scaleX(${mix.toFixed(3)})`;
+      }
+      if (kickMeterRef.current) {
+        kickMeterRef.current.style.transform = `scaleX(${kick.toFixed(3)})`;
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [meterTap]);
+
+  const progressPct = mixProgress
+    ? Math.max(0, Math.min(1, Number(mixProgress.progress) || 0))
+    : 0;
+  const queuedTitle = queuedTrack?.title || queuedTrack?.filename || "";
+
   return (
     <section className="mixer">
       <div className="mixer-head">
@@ -54,8 +110,14 @@ export default function MixerPanel({
       </label>
       <div className="master">
         <span className="group-label">OUTPUT</span>
-        <div className="meter-row"><span>MIX</span><div className="meter"><i /></div></div>
-        <div className="meter-row"><span>KICK</span><div className="meter"><i className="kick" /></div></div>
+        <div className="meter-row">
+          <span>MIX</span>
+          <div className="meter"><i ref={mixMeterRef} className={meterTap ? "live" : undefined} /></div>
+        </div>
+        <div className="meter-row">
+          <span>KICK</span>
+          <div className="meter"><i ref={kickMeterRef} className={meterTap ? "kick live" : "kick"} /></div>
+        </div>
         <label className="level">
           <span>MASTER</span>
           <input
@@ -98,9 +160,56 @@ export default function MixerPanel({
           ? "One EQ and tempo control moves both decks"
           : `Controls: deck ${activeDeck === 0 ? "A" : "B"}`}
       </span>
-      <button className="primary automix" onClick={startAutoMix} disabled={!ready || autoMixing}>
+      <div className="mixer-actions">
+        <button className={autoDj ? "on" : ""} onClick={() => setAutoDj(!autoDj)} disabled={!ready}>
+          {autoDj ? "AUTO-DJ ON" : "AUTO-DJ"}
+        </button>
+        <select
+          aria-label="AutoMix transition style"
+          value={mixStyle}
+          disabled={!ready || autoMixing}
+          onChange={(e) => setMixStyle(e.target.value)}
+        >
+          <option value="auto">Auto (Smart)</option>
+          <option value="bass-swap">Bass Swap</option>
+          <option value="filter">Filter Sweep</option>
+          <option value="smooth">Smooth Fade</option>
+          <option value="vocal-swap">Vocal Swap</option>
+        </select>
+      </div>
+      <button className="primary automix" onClick={() => startAutoMix()} disabled={!ready || autoMixing}>
         {autoMixing ? "Mixing…" : "AUTOMIX · 8 BARS"}
       </button>
+      {mixProgress && (
+        <div className="mix-progress" role="status" aria-live="polite">
+          <div className="mix-progress-head">
+            <span className="mix-progress-bar-count">
+              BAR {mixProgress.bar} / {mixProgress.totalBars}
+            </span>
+            <span className="mix-progress-phase">{phaseLabel(mixProgress)}</span>
+          </div>
+          <div className="mix-progress-track">
+            <span style={{ transform: `scaleX(${progressPct.toFixed(4)})` }} />
+          </div>
+        </div>
+      )}
+      {autoDj && queuedTrack && (
+        <div className="up-next">
+          <span className="up-next-label">UP NEXT</span>
+          <span className="up-next-title" title={queuedTitle}>{queuedTitle}</span>
+          {onSkipQueue && (
+            <button
+              type="button"
+              className="up-next-skip"
+              onClick={() => onSkipQueue()}
+              disabled={!ready || autoMixing}
+              title="Skip queued track and preload next harmonic match"
+            >
+              SKIP
+            </button>
+          )}
+        </div>
+      )}
       {recBlob && (
         <div className="rec-export">
           <span className="group-label">Last take</span>

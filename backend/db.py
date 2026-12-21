@@ -52,6 +52,16 @@ CREATE TABLE IF NOT EXISTS session (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS transitions (
+  from_id TEXT NOT NULL,
+  to_id TEXT NOT NULL,
+  style TEXT NOT NULL DEFAULT 'auto',
+  bars INTEGER NOT NULL DEFAULT 8,
+  cue_out REAL,
+  cue_in REAL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (from_id, to_id)
+);
 """
 
 _SORTS = {
@@ -224,6 +234,60 @@ def delete_track(track_id: str) -> None:
     with connect() as conn:
         conn.execute("DELETE FROM tracks WHERE id=?", (track_id,))
         conn.execute("DELETE FROM jobs WHERE track_id=?", (track_id,))
+        conn.execute(
+            "DELETE FROM transitions WHERE from_id=? OR to_id=?",
+            (track_id, track_id),
+        )
+
+
+def get_transition(from_id: str, to_id: str) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM transitions WHERE from_id=? AND to_id=?",
+            (from_id, to_id),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def upsert_transition(
+    from_id: str,
+    to_id: str,
+    style: str = "auto",
+    bars: int = 8,
+    cue_out: float | None = None,
+    cue_in: float | None = None,
+) -> dict:
+    with connect() as conn:
+        conn.execute(
+            """INSERT INTO transitions
+                 (from_id, to_id, style, bars, cue_out, cue_in, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+               ON CONFLICT(from_id, to_id) DO UPDATE SET
+                 style = excluded.style,
+                 bars = excluded.bars,
+                 cue_out = excluded.cue_out,
+                 cue_in = excluded.cue_in,
+                 updated_at = datetime('now')""",
+            (from_id, to_id, style, int(bars), cue_out, cue_in),
+        )
+    return get_transition(from_id, to_id)
+
+
+def list_transitions() -> list[dict]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM transitions ORDER BY updated_at DESC, from_id ASC, to_id ASC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def delete_transition(from_id: str, to_id: str) -> bool:
+    with connect() as conn:
+        cur = conn.execute(
+            "DELETE FROM transitions WHERE from_id=? AND to_id=?",
+            (from_id, to_id),
+        )
+    return cur.rowcount > 0
 
 
 def get_session() -> dict:

@@ -1,7 +1,16 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { SECTION_COLORS, sectionAt } from "../sections.js";
 
 const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+
+const SECTION_SHORT = {
+  intro: "INTRO",
+  build: "BUILD",
+  drop: "DROP",
+  breakdown: "BRK",
+  groove: "GRV",
+  outro: "OUTRO",
+};
 
 // Bass sits at the back and tallest, hats at the front and shortest, so each
 // column reads as "how loud, and made of what" - the way DJ decks draw it.
@@ -28,12 +37,10 @@ const columnValue = (values, col, cols) => {
   return v;
 };
 
-// The song's parts behind the bars: a faint wash, a solid strip along the
-// bottom, and the part's name where there is room to read it.
+// The song's parts behind the bars: a faint wash and a solid strip along the
+// bottom; inline section pill labels are rendered above the canvas.
 function drawSections(ctx, w, h, dpr, sections, duration) {
   const strip = Math.round(3 * dpr);
-  ctx.font = `600 ${Math.round(9 * dpr)}px ui-monospace, monospace`;
-  ctx.textBaseline = "top";
   for (const s of sections) {
     const x0 = Math.round((s.start / duration) * w);
     const x1 = Math.round((s.end / duration) * w);
@@ -44,10 +51,6 @@ function drawSections(ctx, w, h, dpr, sections, duration) {
     ctx.fillRect(x0, 0, x1 - x0, h);
     ctx.globalAlpha = 0.9;
     ctx.fillRect(x0, h - strip, Math.max(1, x1 - x0 - dpr), strip);
-    if (x1 - x0 >= 44 * dpr) {
-      ctx.globalAlpha = 0.85;
-      ctx.fillText(s.label.toUpperCase(), x0 + 4 * dpr, 3 * dpr);
-    }
   }
   ctx.globalAlpha = 1;
 }
@@ -99,9 +102,34 @@ function renderStatic(w, h, dpr, bands, beats, duration, sections, marks) {
   return layer;
 }
 
+function computeSectionPills(sections, duration) {
+  if (!sections?.length || !duration) return [];
+  const pills = [];
+  let lastPct = -Infinity;
+  const minGapPct = 13;
+  for (const s of sections) {
+    const startPct = Math.max(0, Math.min(100, (s.start / duration) * 100));
+    const widthPct = ((s.end - s.start) / duration) * 100;
+    if (widthPct < 3.5 || startPct > 91) continue;
+    if (startPct - lastPct < minGapPct) continue;
+    const short = SECTION_SHORT[s.label] || s.label.toUpperCase();
+    pills.push({
+      key: `${s.label}-${s.start.toFixed(2)}`,
+      label: short,
+      part: s.label,
+      leftPct: startPct,
+      color: SECTION_COLORS[s.label] || SECTION_COLORS.groove,
+    });
+    lastPct = startPct;
+  }
+  return pills;
+}
+
 export default function Waveform({ peaks, position, duration, beats, sections, marks, onSeek, label = "Track position", disabled = false }) {
   const ref = useRef(null);
   const cache = useRef(null);
+  const [hover, setHover] = useState(null);
+
   useEffect(() => {
     const c = ref.current;
     if (!c) return;
@@ -133,35 +161,88 @@ export default function Waveform({ peaks, position, duration, beats, sections, m
       ctx.fillRect(x - dpr, 0, dpr * 2, h);
     }
   }, [peaks, position, duration, beats, sections, marks]);
+
+  const pills = useMemo(() => computeSectionPills(sections, duration), [sections, duration]);
   const part = sectionAt(sections, position);
+  const hoveredPart = hover ? sectionAt(sections, hover.time) : null;
+  const hoveredPartLabel = hoveredPart ? (SECTION_SHORT[hoveredPart.label] || hoveredPart.label.toUpperCase()) : null;
+
   return (
-    <canvas
-      ref={ref}
-      className="waveform"
-      role="slider"
-      tabIndex={disabled ? -1 : 0}
-      aria-label={label}
-      aria-disabled={disabled || undefined}
-      aria-valuemin={0}
-      aria-valuemax={Math.round(duration)}
-      aria-valuenow={Math.round(position)}
-      aria-valuetext={`${clock(position)} of ${clock(duration)}${part ? `, ${part.label}` : ""}`}
-      onClick={(e) => {
-        if (disabled) return;
-        const r = e.currentTarget.getBoundingClientRect();
-        onSeek(((e.clientX - r.left) / r.width) * duration);
-      }}
-      onKeyDown={(e) => {
-        if (disabled) return;
-        const step = e.shiftKey ? 30 : 5;
-        let target = null;
-        if (e.key === "ArrowRight" || e.key === "ArrowUp") target = position + step;
-        else if (e.key === "ArrowLeft" || e.key === "ArrowDown") target = position - step;
-        else if (e.key === "Home") target = 0;
-        if (target == null) return;
-        e.preventDefault();
-        onSeek(Math.max(0, Math.min(duration, target)));
-      }}
-    />
+    <div className="wave-box">
+      <canvas
+        ref={ref}
+        className="waveform"
+        role="slider"
+        tabIndex={disabled ? -1 : 0}
+        aria-label={label}
+        aria-disabled={disabled || undefined}
+        aria-valuemin={0}
+        aria-valuemax={Math.round(duration)}
+        aria-valuenow={Math.round(position)}
+        aria-valuetext={`${clock(position)} of ${clock(duration)}${part ? `, ${part.label}` : ""}`}
+        onClick={(e) => {
+          if (disabled) return;
+          const r = e.currentTarget.getBoundingClientRect();
+          onSeek(((e.clientX - r.left) / r.width) * duration);
+        }}
+        onMouseMove={(e) => {
+          if (disabled || !duration) return;
+          const r = e.currentTarget.getBoundingClientRect();
+          if (!r.width) return;
+          const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+          setHover({ ratio, time: ratio * duration });
+        }}
+        onMouseLeave={() => setHover(null)}
+        onKeyDown={(e) => {
+          if (disabled) return;
+          const step = e.shiftKey ? 30 : 5;
+          let target = null;
+          if (e.key === "ArrowRight" || e.key === "ArrowUp") target = position + step;
+          else if (e.key === "ArrowLeft" || e.key === "ArrowDown") target = position - step;
+          else if (e.key === "Home") target = 0;
+          if (target == null) return;
+          e.preventDefault();
+          onSeek(Math.max(0, Math.min(duration, target)));
+        }}
+      />
+      {!disabled && pills.length > 0 && (
+        <div className="wave-sections" aria-hidden="true">
+          {pills.map((p) => (
+            <span
+              key={p.key}
+              className="wave-section-pill"
+              data-part={p.part}
+              style={{ left: `${p.leftPct.toFixed(2)}%`, borderColor: p.color, color: p.color }}
+            >
+              {p.label}
+            </span>
+          ))}
+        </div>
+      )}
+      {!disabled && hover && (
+        <>
+          <div
+            className="wave-hover-line"
+            aria-hidden="true"
+            style={{ left: `${(hover.ratio * 100).toFixed(2)}%` }}
+          />
+          <div
+            className="wave-tooltip"
+            aria-hidden="true"
+            style={{ left: `${Math.max(10, Math.min(90, hover.ratio * 100)).toFixed(2)}%` }}
+          >
+            <span>{clock(hover.time)}</span>
+            {hoveredPartLabel && (
+              <>
+                <span className="wave-tooltip-sep">·</span>
+                <span style={{ color: SECTION_COLORS[hoveredPart.label] || undefined }}>
+                  {hoveredPartLabel}
+                </span>
+              </>
+            )}
+          </div>
+        </>
+      )}
+    </div>
   );
 }

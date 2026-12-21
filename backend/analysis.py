@@ -32,19 +32,85 @@ def _estimate_key(y: np.ndarray, sr: int) -> str:
     return best[0]
 
 
+def _compute_rms_db(y: np.ndarray) -> float | None:
+    """Compute integrated RMS level in dBFS, or None if the signal is silent."""
+    if y.size == 0:
+        return None
+    rms = float(np.sqrt(np.mean(y.astype(np.float64) ** 2)))
+    if rms <= 1e-10:
+        return None
+    return round(float(20.0 * np.log10(rms)), 2)
+
+
+def _detect_bars(y: np.ndarray, sr: int, beat_list: list[float]) -> list[float]:
+    """Select the strongest 4-beat downbeat phase using low-frequency and onset energy."""
+    if not beat_list:
+        return []
+    if len(beat_list) == 1 or y.size == 0:
+        return beat_list[::4]
+
+    n_fft = 2048
+    hop_length = 512
+    spec = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop_length)).astype(np.float64)
+    n_frames = spec.shape[1]
+    if n_frames == 0:
+        return beat_list[::4]
+
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+    low_mask = (freqs >= 20.0) & (freqs < _LOW_HZ)
+    if low_mask.any():
+        low_energy = np.sqrt((spec[low_mask] ** 2).mean(axis=0))
+    else:
+        low_energy = np.zeros(n_frames, dtype=np.float64)
+    full_energy = np.sqrt((spec ** 2).mean(axis=0))
+
+    low_flux = np.maximum(0.0, np.diff(low_energy, prepend=0.0))
+    full_flux = np.maximum(0.0, np.diff(full_energy, prepend=0.0))
+
+    def _peak_norm(arr: np.ndarray) -> np.ndarray:
+        peak = float(arr.max())
+        return arr / peak if peak > 0.0 else arr
+
+    # Weight linear low-frequency energy and onset flux more heavily than full-band onsets.
+    combined = (
+        0.45 * _peak_norm(low_energy)
+        + 0.35 * _peak_norm(low_flux)
+        + 0.20 * _peak_norm(full_flux)
+    )
+
+    frames = librosa.time_to_frames(np.asarray(beat_list), sr=sr, hop_length=hop_length)
+    beat_scores = np.zeros(len(beat_list), dtype=np.float64)
+    for idx, f in enumerate(frames):
+        lo = max(0, int(f) - 1)
+        hi = min(n_frames, int(f) + 2)
+        if hi > lo:
+            beat_scores[idx] = float(combined[lo:hi].max())
+
+    best_offset = 0
+    best_score = -1.0
+    for offset in range(min(4, len(beat_list))):
+        phase_scores = beat_scores[offset::4]
+        score = float(phase_scores.mean()) if phase_scores.size else -1.0
+        if score > best_score:
+            best_score = score
+            best_offset = offset
+
+    return beat_list[best_offset::4]
+
+
 def analyze(path: Path) -> dict:
-    """Analyze an audio file and return tempo, beat grid, key, and duration."""
+    """Analyze an audio file and return tempo, beat grid, key, duration, and RMS loudness."""
     y, sr = librosa.load(str(path), sr=22050, mono=True)
     duration = float(librosa.get_duration(y=y, sr=sr))
 
     tempo, beats = librosa.beat.beat_track(y=y, sr=sr, units="time")
     bpm = float(np.atleast_1d(tempo)[0])
 
-    # Downbeats every 4 beats for a simple bar grid.
     beat_list = [round(float(b), 4) for b in beats]
-    bars = [beat_list[i] for i in range(0, len(beat_list), 4)]
+    bars = _detect_bars(y, sr, beat_list)
 
     key = _estimate_key(y, sr)
+    rms_db = _compute_rms_db(y)
 
     return {
         "version": ANALYSIS_VERSION,
@@ -53,6 +119,7 @@ def analyze(path: Path) -> dict:
         "duration": round(duration, 3),
         "beats": beat_list,
         "bars": bars,
+        "rms_db": rms_db,
     }
 
 

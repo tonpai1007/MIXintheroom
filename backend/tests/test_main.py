@@ -93,6 +93,45 @@ class ApiRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIsNone(db.get_track("old"))
 
+    def test_transitions_endpoints_roundtrip(self):
+        self.assertEqual(self.client.get("/api/transitions").json(), {"transitions": []})
+        self.assertEqual(self.client.get("/api/transitions/a/b").status_code, 404)
+
+        put_res = self.client.put(
+            "/api/transitions/a/b",
+            json={"style": "vocal-swap", "bars": 16, "cue_out": 140.25, "cue_in": 8.5},
+        )
+        self.assertEqual(put_res.status_code, 200)
+        recipe = put_res.json()
+        self.assertEqual(recipe["from_id"], "a")
+        self.assertEqual(recipe["to_id"], "b")
+        self.assertEqual(recipe["style"], "vocal-swap")
+        self.assertEqual(recipe["bars"], 16)
+        self.assertEqual(recipe["cue_out"], 140.25)
+        self.assertEqual(recipe["cue_in"], 8.5)
+        self.assertIn("updated_at", recipe)
+
+        get_one = self.client.get("/api/transitions/a/b")
+        self.assertEqual(get_one.status_code, 200)
+        self.assertEqual(get_one.json(), recipe)
+
+        # Partial payload uses defaults cleanly.
+        put_defaults = self.client.put("/api/transitions/b/c", json={"style": "filter"})
+        self.assertEqual(put_defaults.status_code, 200)
+        self.assertEqual(put_defaults.json()["style"], "filter")
+        self.assertEqual(put_defaults.json()["bars"], 8)
+        self.assertIsNone(put_defaults.json()["cue_out"])
+        self.assertIsNone(put_defaults.json()["cue_in"])
+
+        list_res = self.client.get("/api/transitions")
+        self.assertEqual(list_res.status_code, 200)
+        self.assertEqual(len(list_res.json()["transitions"]), 2)
+
+        del_res = self.client.delete("/api/transitions/a/b")
+        self.assertEqual(del_res.status_code, 200)
+        self.assertEqual(del_res.json(), {"ok": True})
+        self.assertEqual(self.client.get("/api/transitions/a/b").status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -75,6 +75,13 @@ class DownloadIn(BaseModel):
     url: str
 
 
+class TransitionIn(BaseModel):
+    style: str = "auto"
+    bars: int = 8
+    cue_out: float | None = None
+    cue_in: float | None = None
+
+
 @lru_cache(maxsize=1)
 def _toolchain() -> dict:
     # Polled every 15 s by every open tab; the PATH scan never changes while
@@ -108,6 +115,37 @@ def get_session():
 @app.post("/api/session")
 def post_session(body: dict[str, object]):
     return db.save_session(body)
+
+
+@app.get("/api/transitions")
+def get_transitions():
+    return {"transitions": db.list_transitions()}
+
+
+@app.get("/api/transitions/{from_id}/{to_id}")
+def get_transition(from_id: str, to_id: str):
+    recipe = db.get_transition(from_id, to_id)
+    if not recipe:
+        raise HTTPException(status_code=404, detail="Transition recipe not found")
+    return recipe
+
+
+@app.put("/api/transitions/{from_id}/{to_id}")
+def put_transition(from_id: str, to_id: str, body: TransitionIn):
+    return db.upsert_transition(
+        from_id,
+        to_id,
+        style=body.style,
+        bars=body.bars,
+        cue_out=body.cue_out,
+        cue_in=body.cue_in,
+    )
+
+
+@app.delete("/api/transitions/{from_id}/{to_id}")
+def delete_transition(from_id: str, to_id: str):
+    db.delete_transition(from_id, to_id)
+    return {"ok": True}
 
 
 def _record_analysis(track_id: str, path: Path) -> dict:

@@ -13,6 +13,9 @@ export class Deck {
     this.duration = 0;
     this.bpm = 0;
     this.beats = [];
+    this.bars = [];
+    this.autoGain = 1;
+    this.rmsDb = null;
     this.keyLock = false;
     this.keylockReady = false; // true once the worklet module is live
     this.stems = null;       // { name: AudioBuffer } when separated
@@ -41,8 +44,11 @@ export class Deck {
     this.echo.connect(this.echoFb).connect(this.echo);
 
     this.low.connect(this.mid).connect(this.high).connect(this.fxFilter);
-    this.fxFilter.connect(this.fxDry).connect(this.channel);
-    this.fxFilter.connect(this.echo).connect(this.echoWet).connect(this.channel);
+    this.trimGain = ctx.createGain();
+    this.trimGain.gain.value = 1;
+    this.fxFilter.connect(this.fxDry).connect(this.trimGain);
+    this.fxFilter.connect(this.echo).connect(this.echoWet).connect(this.trimGain);
+    this.trimGain.connect(this.channel);
     this.channel.connect(this.dest);
     this._workletReady = null;
   }
@@ -71,6 +77,45 @@ export class Deck {
     this.stems = null;
     this.stemValues = {};
     this.activeStem = null;
+    this._computeAutoGain();
+  }
+
+  _computeAutoGain() {
+    const buf = this.buffer;
+    if (!buf || !buf.length) {
+      this.autoGain = 1;
+      this.rmsDb = null;
+      this.trimGain.gain.value = 1;
+      return;
+    }
+    const ch0 = buf.getChannelData(0);
+    const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : null;
+    const start = Math.floor(ch0.length * 0.1);
+    const end = Math.max(start + 1, Math.floor(ch0.length * 0.9));
+    let sumSq = 0;
+    let count = 0;
+    for (let i = start; i < end; i += 64) {
+      const s0 = ch0[i];
+      if (ch1) {
+        const s1 = ch1[i];
+        sumSq += 0.5 * (s0 * s0 + s1 * s1);
+      } else {
+        sumSq += s0 * s0;
+      }
+      count++;
+    }
+    const rms = count > 0 ? Math.sqrt(sumSq / count) : 0;
+    if (rms < 1e-5) {
+      this.autoGain = 1;
+      this.rmsDb = null;
+      this.trimGain.gain.value = 1;
+      return;
+    }
+    this.rmsDb = 20 * Math.log10(rms);
+    const targetRms = Math.pow(10, -14 / 20);
+    const gain = Math.max(0.35, Math.min(1.8, targetRms / rms));
+    this.autoGain = gain;
+    this.trimGain.gain.value = gain;
   }
 
   // Load separated stems (map of name -> url) into buffers.
@@ -97,9 +142,10 @@ export class Deck {
     return Object.keys(this.stems);
   }
 
-  setAnalysis({ bpm, beats, camelot }) {
+  setAnalysis({ bpm, beats, bars, camelot }) {
     this.bpm = bpm || 0;
     this.beats = beats || [];
+    this.bars = bars || [];
     this.camelot = camelot || null;
   }
 
@@ -176,7 +222,7 @@ export class Deck {
     this.voiceGains = {};
   }
 
-  play() {
+  play(startTime = null) {
     if (this.playing) return;
     const hasStems = !!(this.stems && Object.keys(this.stems).length);
     if (!hasStems && !this.buffer) return;
@@ -189,8 +235,12 @@ export class Deck {
     } else {
       this._makeVoice(this._activeBuffer(), null);
     }
-    this.startedAt = this.ctx.currentTime;
-    for (const src of this.sources) src.start(0, this.offset);
+    const now = this.ctx.currentTime;
+    const scheduled = startTime != null && startTime > now;
+    this.startedAt = scheduled ? startTime : now;
+    for (const src of this.sources) {
+      src.start(scheduled ? startTime : 0, this.offset);
+    }
     this.playing = true;
   }
 
@@ -206,7 +256,7 @@ export class Deck {
   position() {
     if (!this.buffer) return 0;
     if (!this.playing) return this.offset;
-    const elapsed = (this.ctx.currentTime - this.startedAt) * this.rate;
+    const elapsed = Math.max(0, this.ctx.currentTime - this.startedAt) * this.rate;
     if (this.loop) {
       const len = Math.max(0.001, this.loop.end - this.loop.start);
       const rel = Math.max(0, this.offset - this.loop.start);
@@ -230,12 +280,24 @@ export class Deck {
   }
 
   setRate(r) {
-    const pos = this.position();
-    const wasPlaying = this.playing;
-    this.pause();
+    if (!this.playing) {
+      this.rate = r;
+      return;
+    }
+    const now = this.ctx.currentTime;
+    this.offset = this.position();
+    this.startedAt = now;
     this.rate = r;
-    this.offset = pos;
-    if (wasPlaying) this.play();
+    if (this.keyLock && this.keylockReady) {
+      for (const node of this.keylockNodes) {
+        const param = node.parameters?.get("tempo");
+        if (param) param.setTargetAtTime(r, now, 0.02);
+      }
+    } else {
+      for (const src of this.sources) {
+        src.playbackRate.setTargetAtTime(r, now, 0.02);
+      }
+    }
   }
 
   // Isolate a stem (name) or restore all stems (null). Gains update live.
@@ -313,7 +375,9 @@ export class Deck {
   }
 
   setGain(g) { this.channel.gain.value = g; }
-  setEQ(band, db) { this[band].gain.value = db; }
+  setEQ(band, db, when = null, tc = 0.015) {
+    this[band].gain.setTargetAtTime(db, when ?? this.ctx.currentTime, tc);
+  }
 
   // Bipolar DJ filter: -1 = lowpass sweep down, 0 = bypass, +1 = highpass sweep up.
   setFilter(amount) {
@@ -369,4 +433,54 @@ export function playSlice(ctx, destination, buffer, start, duration, rate = 1) {
   g.gain.value = 1;
   src.connect(g).connect(destination);
   src.start(0, start, duration);
+}
+
+// Lightweight meter tap for visualizers / VU meters: connects sourceNode to an
+// AnalyserNode and returns { getLevels() } with { mix, kick } normalized to 0..1.
+export function createMeterTap(ctx, sourceNode) {
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 256;
+  analyser.smoothingTimeConstant = 0.75;
+  sourceNode.connect(analyser);
+
+  const fftSize = analyser.fftSize || 256;
+  const binCount = analyser.frequencyBinCount || fftSize / 2;
+  const timeBuf = new Float32Array(fftSize);
+  const byteTimeBuf = new Uint8Array(fftSize);
+  const freqBuf = new Uint8Array(binCount);
+
+  return {
+    getLevels() {
+      let sumSq = 0;
+      if (typeof analyser.getFloatTimeDomainData === "function") {
+        analyser.getFloatTimeDomainData(timeBuf);
+        for (let i = 0; i < timeBuf.length; i++) {
+          const s = timeBuf[i];
+          sumSq += s * s;
+        }
+      } else if (typeof analyser.getByteTimeDomainData === "function") {
+        analyser.getByteTimeDomainData(byteTimeBuf);
+        for (let i = 0; i < byteTimeBuf.length; i++) {
+          const s = (byteTimeBuf[i] - 128) / 128;
+          sumSq += s * s;
+        }
+      }
+      const mix = Math.max(0, Math.min(1, Math.sqrt(sumSq / fftSize)));
+
+      let kick = 0;
+      if (typeof analyser.getByteFrequencyData === "function") {
+        analyser.getByteFrequencyData(freqBuf);
+        const sampleRate = ctx?.sampleRate || 44100;
+        const binHz = sampleRate / fftSize;
+        const kickBins = Math.max(1, Math.min(freqBuf.length, Math.ceil(150 / binHz)));
+        let kickSum = 0;
+        for (let i = 0; i < kickBins; i++) {
+          kickSum += freqBuf[i] / 255;
+        }
+        kick = Math.max(0, Math.min(1, kickSum / kickBins));
+      }
+
+      return { mix, kick };
+    },
+  };
 }

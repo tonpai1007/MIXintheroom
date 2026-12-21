@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
-import { Deck, playSlice } from "./engine.js";
-import { AutoMix, isHarmonic } from "./automix.js";
+import { Deck, playSlice, createMeterTap } from "./engine.js";
+import { AutoMix, isHarmonic, pickTransitionTrigger, orderMixQueue } from "./automix.js";
+import { renderMixtape } from "./mixtapeExport.js";
 import { MidiManager, DEFAULT_MAP } from "./midi.js";
 import { loadState, patchState, hydrateState } from "./persistence.js";
 import { Visuals } from "./visuals.js";
@@ -11,6 +12,8 @@ import { startCyberTheme } from "./cyber.js";
 import LibraryPanel from "./components/LibraryPanel.jsx";
 import DeckView from "./components/DeckView.jsx";
 import MixerPanel from "./components/MixerPanel.jsx";
+import SpotifyMixView from "./components/SpotifyMixView.jsx";
+import BeatGridStrip from "./components/BeatGridStrip.jsx";
 import HarmonicPanel from "./components/HarmonicPanel.jsx";
 import SamplerPanel from "./components/SamplerPanel.jsx";
 import UtilityRow from "./components/UtilityRow.jsx";
@@ -98,6 +101,7 @@ async function pollJob(jobId, onStatus) {
 export default function App() {
   const ctxRef = useRef(null);
   const masterRef = useRef(null);
+  const meterTapRef = useRef(null);
   const decksRef = useRef(null);
   const gainsRef = useRef(null);
   const samplerRef = useRef(null);
@@ -130,6 +134,20 @@ export default function App() {
   const [separating, setSeparating] = useState([false, false]);
   const [autoMixing, setAutoMixing] = useState(false);
   const [autoMixTo, setAutoMixTo] = useState(null);
+  const [mixProgress, setMixProgress] = useState(null);
+  const [autoDj, setAutoDj] = useState(false);
+  const [queuedTrack, setQueuedTrack] = useState(null);
+  const queuedTrackRef = useRef(null);
+  const [mixStyle, setMixStyle] = useState("auto");
+  const [mixBars, setMixBars] = useState(8);
+  const [viewMode, setViewMode] = useState("mix");
+  const [countdownSec, setCountdownSec] = useState(null);
+  const [recipes, setRecipes] = useState({});
+  const [manualQueueIds, setManualQueueIds] = useState(null);
+  const [removedQueueIds, setRemovedQueueIds] = useState(() => new Set());
+  const [exportingMixtape, setExportingMixtape] = useState(null);
+  const playedIdsRef = useRef(new Set());
+  const autoLoadingRef = useRef(false);
   const [midi, setMidi] = useState({ status: "off", inputs: [] });
   const [linked, setLinked] = useState(false);
   const [dual, setDual] = useState(false);
@@ -168,6 +186,19 @@ export default function App() {
   // The library is read-only data; load it on mount so the app never shows an
   // empty collection while the backend already has tracks.
   useEffect(() => { refreshTracks(); }, [refreshTracks]);
+
+  // Load saved A->B transition recipes on startup.
+  useEffect(() => {
+    api("/transitions")
+      .then((res) => {
+        const map = {};
+        for (const r of res?.transitions || []) {
+          map[`${r.from_id}->${r.to_id}`] = r;
+        }
+        setRecipes(map);
+      })
+      .catch(() => {});
+  }, []);
 
   // Keep a lightweight backend health pill fresh; reload the library when it
   // comes back so a backend restart cannot leave stale track data on screen.
@@ -261,18 +292,33 @@ export default function App() {
   }, [focusMode]);
 
   const initAudio = () => {
-    if (ctxRef.current) return;
+    if (ctxRef.current) {
+      return {
+        ctx: ctxRef.current,
+        decks: decksRef.current,
+        gains: gainsRef.current,
+        automix: automixRef.current,
+      };
+    }
     const ctx = new (window.AudioContext || window.webkitAudioContext)();
     const master = ctx.createGain();
-    master.connect(ctx.destination);
+    const limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.value = -2;
+    limiter.knee.value = 6;
+    limiter.ratio.value = 12;
+    limiter.attack.value = 0.003;
+    limiter.release.value = 0.15;
+    master.connect(limiter);
+    limiter.connect(ctx.destination);
+    meterTapRef.current = createMeterTap(ctx, limiter);
     startCyberTheme(ctx, master);
     const gL = ctx.createGain(), gR = ctx.createGain();
     gL.connect(master); gR.connect(master);
     const dL = new Deck(ctx, gL), dR = new Deck(ctx, gR);
     const sampler = ctx.createGain(); sampler.connect(master);
-    // Record tap on the master bus.
+    // Record tap on the master bus (post-limiter so recordings do not clip).
     const recDest = ctx.createMediaStreamDestination();
-    master.connect(recDest);
+    limiter.connect(recDest);
     recorderRef.current = { dest: recDest, recorder: null, chunks: [], startAt: 0 };
     ctxRef.current = ctx; masterRef.current = master;
     decksRef.current = [dL, dR];
@@ -282,19 +328,33 @@ export default function App() {
     automixRef.current = new AutoMix(
       ctx, [dL, dR], [gL, gR],
       (v) => setCross(v),
-      ({ harmonic, targetBpm, to }) => {
+      ({ harmonic, targetBpm, to, canBeatmatch }) => {
         setAutoMixTo(to);
-        setBusy(harmonic
-          ? `AutoMix: harmonic, syncing to ${targetBpm.toFixed(1)} BPM`
-          : `AutoMix: keys not compatible — syncing to ${targetBpm.toFixed(1)} BPM anyway`);
+        if (!canBeatmatch) {
+          setBusy("AutoMix: BPM gap too wide — crossfading without beatmatch");
+        } else {
+          setBusy(harmonic
+            ? `AutoMix: harmonic, syncing to ${targetBpm.toFixed(1)} BPM`
+            : `AutoMix: keys not compatible — syncing to ${targetBpm.toFixed(1)} BPM anyway`);
+        }
       },
-      () => { setAutoMixing(false); setAutoMixTo(null); setBusy(""); }
+      ({ to }) => {
+        if (typeof to === "number") setActiveDeck(to);
+        setAutoMixing(false);
+        setAutoMixTo(null);
+        setMixProgress(null);
+        setBusy("");
+        setDeckState((x) => x + 1);
+      },
+      (idx, band, val) => setEqs((prev) => prev.map((e, j) => (j === idx ? { ...e, [band]: val } : e))),
+      (p) => setMixProgress(p)
     );
 
     midiRef.current = new MidiManager((action, value) => handleMidi(action, value), (s) => setMidi(s));
     midiRef.current.map = { ...DEFAULT_MAP };
 
     setReady(true);
+    return { ctx, decks: [dL, dR], gains: [gL, gR], automix: automixRef.current };
   };
 
   const handleMidi = (action, value) => {
@@ -316,7 +376,8 @@ export default function App() {
   useEffect(() => {
     const onKey = (e) => {
       if (e.key === "Escape") { setFocusMode(false); return; }
-      if (e.target.tagName === "INPUT") return;
+      const tag = e.target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) return;
       if (!decksRef.current) return;
       if (e.code === "Space") {
         e.preventDefault();
@@ -325,6 +386,16 @@ export default function App() {
       }
       if (e.key === "1") setActiveDeck(0);
       if (e.key === "2") setActiveDeck(1);
+      if (e.key === "[") {
+        e.preventDefault();
+        decksRef.current[activeDeck].beatJump(-4);
+        setDeckState((x) => x + 1);
+      }
+      if (e.key === "]") {
+        e.preventDefault();
+        decksRef.current[activeDeck].beatJump(4);
+        setDeckState((x) => x + 1);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -612,7 +683,7 @@ export default function App() {
   }, [ready, tracks, sessionReady]);
 
   const loadTrack = async (track, deckIndex, restore = false) => {
-    if (!ready || !decksRef.current) {
+    if (!decksRef.current) {
       setError("Enable audio before loading a track.");
       return;
     }
@@ -786,12 +857,48 @@ export default function App() {
     }
   };
 
-  const startAutoMix = () => {
-    // Transition from the currently-active (playing) deck to the other.
-    const from = activeDeck;
-    const ok = automixRef.current.start(from, 8);
-    if (ok) setAutoMixing(true);
-    else setError("AutoMix needs a playing deck and a loaded other deck.");
+  const startAutoMix = async (explicitFrom = null) => {
+    const decks = decksRef.current;
+    if (!decks || !automixRef.current) return false;
+    const from = typeof explicitFrom === "number"
+      ? explicitFrom
+      : (decks[activeDeck]?.playing ? activeDeck : (decks[1 - activeDeck]?.playing ? 1 - activeDeck : activeDeck));
+    const to = 1 - from;
+    if (decks[from]?.playing && !decks[to]?.buffer) {
+      const cur = latest.current;
+      const playable = (cur.tracks || []).filter((t) => t.size > 0);
+      const leadTrack = playable.find((t) => t.id === decks[from].trackId) || null;
+      const exclude = new Set(playedIdsRef.current);
+      if (decks[from].trackId) exclude.add(decks[from].trackId);
+      const nextTrack = orderMixQueue(playable, leadTrack, exclude, 1)[0];
+      if (nextTrack) {
+        autoLoadingRef.current = true;
+        try {
+          await loadTrack(nextTrack, to);
+        } finally {
+          autoLoadingRef.current = false;
+        }
+      }
+    }
+    const cur = latest.current;
+    const fromId = decks[from]?.trackId;
+    const toId = decks[to]?.trackId;
+    const pairRecipe = fromId && toId ? cur.recipes?.[`${fromId}->${toId}`] : null;
+    const ok = await automixRef.current.start(from, {
+      bars: pairRecipe?.bars ?? cur.mixBars,
+      style: pairRecipe?.style ?? cur.mixStyle,
+      fromSections: cur.sections[from],
+      toSections: cur.sections[to],
+      cueIn: pairRecipe?.cue_in ?? null,
+    });
+    if (ok) {
+      setAutoMixing(true);
+      updateQueuedTrack(null);
+    } else {
+      setAutoMixing(false);
+      setError("AutoMix needs a playing deck and a loaded other deck.");
+    }
+    return ok;
   };
 
   const connectMidi = async () => {
@@ -894,7 +1001,189 @@ export default function App() {
   latest.current = {
     analyzeDeck, syncDeck, setRateFor, setEqFor, separateDeck, setStemVolume, stemNames,
     loadTrack, downloadLocal, redownloadTrack, enrichTrack, removeTrack, download,
+    startAutoMix, tracks, sections, analyses, autoMixing, mixStyle, mixBars,
   };
+
+  const pickNextAutoTrack = useCallback((leadId) => {
+    const cur = latest.current;
+    const allTracks = (cur.tracks || []).filter((t) => t.size > 0);
+    if (allTracks.length < 2) return null;
+    const loaded = new Set((decksRef.current || []).map((d) => d?.trackId).filter(Boolean));
+    const exclude = new Set(loaded);
+    for (const id of playedIdsRef.current) exclude.add(id);
+    for (const id of cur.removedQueueIds || []) exclude.add(id);
+    const queuedFirst = (cur.effectiveQueue || []).find((t) => t.size > 0 && !exclude.has(t.id));
+    if (queuedFirst) return queuedFirst;
+    const current = allTracks.find((t) => t.id === leadId) || null;
+    let picked = orderMixQueue(allTracks, current, exclude, 1)[0];
+    if (!picked) {
+      playedIdsRef.current = new Set(leadId ? [leadId] : []);
+      const freshExclude = new Set(loaded);
+      picked = orderMixQueue(allTracks, current, freshExclude, 1)[0];
+    }
+    return picked || null;
+  }, []);
+
+  const updateQueuedTrack = useCallback((track) => {
+    queuedTrackRef.current = track;
+    setQueuedTrack((prev) => (prev?.id === track?.id ? prev : track));
+  }, []);
+
+  const skipAutoQueue = useCallback(async () => {
+    const cur = latest.current;
+    const decks = decksRef.current;
+    if (!decks || !ready || autoLoadingRef.current || cur.autoMixing || automixRef.current?.active) return;
+    const playing = [0, 1].filter((i) => decks[i]?.playing);
+    const li = playing.length === 1 ? playing[0] : activeDeck;
+    const ni = 1 - li;
+    const leadDeck = decks[li];
+    const nextDeck = decks[ni];
+    if (!leadDeck?.buffer) return;
+    if (nextDeck?.trackId) playedIdsRef.current.add(nextDeck.trackId);
+    if (queuedTrackRef.current?.id) playedIdsRef.current.add(queuedTrackRef.current.id);
+    const nextTrack = pickNextAutoTrack(leadDeck.trackId);
+    if (!nextTrack) {
+      updateQueuedTrack(null);
+      return;
+    }
+    autoLoadingRef.current = true;
+    try {
+      await cur.loadTrack(nextTrack, ni);
+      updateQueuedTrack(nextTrack);
+    } finally {
+      autoLoadingRef.current = false;
+    }
+  }, [ready, activeDeck, pickNextAutoTrack, updateQueuedTrack]);
+
+  const promoteToNext = useCallback(async (track) => {
+    if (!track) return;
+    const decks = decksRef.current;
+    if (!decks || autoLoadingRef.current || latest.current.autoMixing || automixRef.current?.active) return;
+    const playing = [0, 1].filter((i) => decks[i]?.playing);
+    const li = playing.length === 1 ? playing[0] : activeDeck;
+    const ni = 1 - li;
+    autoLoadingRef.current = true;
+    try {
+      await latest.current.loadTrack(track, ni);
+      updateQueuedTrack(track);
+    } finally {
+      autoLoadingRef.current = false;
+    }
+  }, [activeDeck, updateQueuedTrack]);
+
+  const startSpotifyMix = async () => {
+    const audio = initAudio();
+    if (audio.ctx.state === "suspended") {
+      await audio.ctx.resume().catch(() => {});
+    }
+    setAutoDj(true);
+    const playable = (latest.current.tracks || []).filter((t) => t.size > 0);
+    if (!playable.length) {
+      setError("No playable tracks in library. Download a YouTube track first.");
+      return;
+    }
+    const decks = audio.decks;
+    const playing = [0, 1].filter((i) => decks[i]?.playing);
+    if (playing.length === 0) {
+      let leadTrack = playable.find((t) => t.id === decks[0]?.trackId) || playable[0];
+      if (!decks[0]?.buffer) {
+        await loadTrack(leadTrack, 0);
+      }
+      applyCross(0, false);
+      decks[0].play();
+      setActiveDeck(0);
+      setDeckState((x) => x + 1);
+      if (decks[0].trackId) playedIdsRef.current.add(decks[0].trackId);
+      leadTrack = playable.find((t) => t.id === decks[0].trackId) || leadTrack;
+      if (!decks[1]?.buffer || decks[1].trackId === decks[0].trackId) {
+        const nextTrack = orderMixQueue(playable, leadTrack, playedIdsRef.current, 1)[0];
+        if (nextTrack) {
+          autoLoadingRef.current = true;
+          try {
+            await loadTrack(nextTrack, 1);
+            updateQueuedTrack(nextTrack);
+          } finally {
+            autoLoadingRef.current = false;
+          }
+        }
+      } else {
+        const existing = playable.find((t) => t.id === decks[1].trackId) || { id: decks[1].trackId, title: decks[1].title };
+        updateQueuedTrack(existing);
+      }
+    } else if (playing.length === 1) {
+      const li = playing[0];
+      const ni = 1 - li;
+      if (decks[li].trackId) playedIdsRef.current.add(decks[li].trackId);
+      if (!decks[ni]?.buffer) {
+        const leadTrack = playable.find((t) => t.id === decks[li].trackId) || null;
+        const nextTrack = orderMixQueue(playable, leadTrack, playedIdsRef.current, 1)[0];
+        if (nextTrack) {
+          autoLoadingRef.current = true;
+          try {
+            await loadTrack(nextTrack, ni);
+            updateQueuedTrack(nextTrack);
+          } finally {
+            autoLoadingRef.current = false;
+          }
+        }
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!ready || !autoDj) {
+      updateQueuedTrack(null);
+      return;
+    }
+
+    const id = setInterval(async () => {
+      const cur = latest.current;
+      const decks = decksRef.current;
+      if (!decks || cur.autoMixing || automixRef.current?.active) return;
+      const playing = [0, 1].filter((i) => decks[i]?.playing);
+      if (playing.length !== 1) return;
+      const li = playing[0];
+      const ni = 1 - li;
+      const leadDeck = decks[li];
+      const nextDeck = decks[ni];
+      if (leadDeck.trackId) playedIdsRef.current.add(leadDeck.trackId);
+
+      const needsPreload = !nextDeck?.buffer
+        || (!nextDeck.playing && (nextDeck.trackId === leadDeck.trackId || playedIdsRef.current.has(nextDeck.trackId)));
+      if (needsPreload && !autoLoadingRef.current) {
+        const nextTrack = pickNextAutoTrack(leadDeck.trackId);
+        if (nextTrack) {
+          autoLoadingRef.current = true;
+          try {
+            await cur.loadTrack(nextTrack, ni);
+            updateQueuedTrack(nextTrack);
+          } finally {
+            autoLoadingRef.current = false;
+          }
+        } else {
+          updateQueuedTrack(null);
+        }
+        return;
+      }
+
+      if (nextDeck?.buffer && !nextDeck.playing && !autoLoadingRef.current) {
+        const nextObj = (cur.tracks || []).find((t) => t.id === nextDeck.trackId)
+          || (nextDeck.trackId ? { id: nextDeck.trackId, title: nextDeck.title } : null);
+        updateQueuedTrack(nextObj);
+        const pairRecipe = leadDeck?.trackId && nextDeck?.trackId
+          ? cur.recipes?.[`${leadDeck.trackId}->${nextDeck.trackId}`]
+          : null;
+        const triggerAt = pickTransitionTrigger(
+          leadDeck, cur.sections[li], pairRecipe?.bars ?? cur.mixBars, pairRecipe?.cue_out ?? null
+        );
+        if (triggerAt != null && leadDeck.position() >= triggerAt) {
+          updateQueuedTrack(null);
+          await cur.startAutoMix(li);
+        }
+      }
+    }, 500);
+    return () => clearInterval(id);
+  }, [ready, autoDj, pickNextAutoTrack, updateQueuedTrack]);
   const stable = useMemo(() => {
     const call = (name) => (...args) => latest.current[name](...args);
     return {
@@ -941,8 +1230,31 @@ export default function App() {
   const [playingKey, setPlayingKey] = useState("");
   useEffect(() => {
     const id = setInterval(() => {
-      const key = (decksRef.current || []).map((d) => (d?.playing ? 1 : 0)).join("");
+      const decks = decksRef.current;
+      const key = (decks || []).map((d) => (d?.playing ? 1 : 0)).join("");
       setPlayingKey((k) => (k === key ? k : key));
+      const cur = latest.current;
+      if (!decks || !cur || cur.autoMixing || automixRef.current?.active) {
+        setCountdownSec((prev) => (prev === null ? prev : null));
+        return;
+      }
+      const playing = [0, 1].filter((i) => decks[i]?.playing);
+      if (playing.length !== 1) {
+        setCountdownSec((prev) => (prev === null ? prev : null));
+        return;
+      }
+      const li = playing[0];
+      const ni = 1 - li;
+      const leadDeck = decks[li];
+      const nextDeck = decks[ni];
+      const pairRecipe = leadDeck?.trackId && nextDeck?.trackId
+        ? cur.recipes?.[`${leadDeck.trackId}->${nextDeck.trackId}`]
+        : null;
+      const triggerAt = pickTransitionTrigger(
+        leadDeck, cur.sections[li], pairRecipe?.bars ?? cur.mixBars, pairRecipe?.cue_out ?? null
+      );
+      const nextSec = triggerAt != null ? Math.max(0, Math.round(triggerAt - leadDeck.position())) : null;
+      setCountdownSec((prev) => (prev === nextSec ? prev : nextSec));
     }, 500);
     return () => clearInterval(id);
   }, []);
@@ -970,6 +1282,164 @@ export default function App() {
     allMarks[li] = marks;
     return { hints, marks: allMarks };
   }, [deckState, playingKey, sections, analyses]);
+
+  const liveDecks = decksRef.current;
+  const leadIndex = liveDecks?.[0]?.playing && !liveDecks?.[1]?.playing
+    ? 0
+    : liveDecks?.[1]?.playing && !liveDecks?.[0]?.playing
+      ? 1
+      : autoMixTo != null
+        ? 1 - autoMixTo
+        : liveDecks?.[activeDeck]?.buffer
+          ? activeDeck
+          : liveDecks?.[0]?.buffer
+            ? 0
+            : liveDecks?.[1]?.buffer
+              ? 1
+              : activeDeck;
+  const nextIndex = 1 - leadIndex;
+  const leadDeck = liveDecks?.[leadIndex] || EMPTY_DECK;
+  const nextDeck = liveDecks?.[nextIndex] || EMPTY_DECK;
+  const playableCount = useMemo(() => tracks.filter((t) => t.size > 0).length, [tracks]);
+  const currentTrack = useMemo(
+    () => tracks.find((t) => t.id === leadDeck?.trackId) || null,
+    [tracks, leadDeck?.trackId]
+  );
+  const resolvedQueuedTrack = queuedTrack
+    || (nextDeck?.trackId
+      ? tracks.find((t) => t.id === nextDeck.trackId) || { id: nextDeck.trackId, title: nextDeck.title }
+      : null);
+  const effectiveQueue = useMemo(() => {
+    const exclude = new Set(playedIdsRef.current);
+    for (const id of removedQueueIds) exclude.add(id);
+    if (leadDeck?.trackId) exclude.add(leadDeck.trackId);
+    if (resolvedQueuedTrack?.id) exclude.add(resolvedQueuedTrack.id);
+    if (nextDeck?.trackId) exclude.add(nextDeck.trackId);
+
+    const playableById = new Map(tracks.filter((t) => t.size > 0).map((t) => [t.id, t]));
+    const ordered = [];
+    const seen = new Set(exclude);
+    if (Array.isArray(manualQueueIds)) {
+      for (const id of manualQueueIds) {
+        if (seen.has(id)) continue;
+        const t = playableById.get(id);
+        if (t) {
+          ordered.push(t);
+          seen.add(id);
+        }
+      }
+    }
+    const autoRemainder = orderMixQueue(tracks, currentTrack, seen, 6);
+    for (const t of autoRemainder) {
+      if (!seen.has(t.id)) {
+        ordered.push(t);
+        seen.add(t.id);
+      }
+    }
+    return ordered.slice(0, 6);
+  }, [tracks, currentTrack, leadDeck?.trackId, nextDeck?.trackId, resolvedQueuedTrack?.id, manualQueueIds, removedQueueIds, deckState, playingKey]);
+
+  const activeRecipeKey = leadDeck?.trackId && (resolvedQueuedTrack?.id || nextDeck?.trackId)
+    ? `${leadDeck.trackId}->${resolvedQueuedTrack?.id || nextDeck?.trackId}`
+    : null;
+  const recipeSaved = Boolean(activeRecipeKey && recipes[activeRecipeKey]);
+
+  const saveRecipe = useCallback(async () => {
+    const fromId = leadDeck?.trackId;
+    const toId = resolvedQueuedTrack?.id || nextDeck?.trackId;
+    if (!fromId || !toId) return;
+    try {
+      const saved = await api(`/transitions/${encodeURIComponent(fromId)}/${encodeURIComponent(toId)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ style: mixStyle, bars: mixBars }),
+      });
+      setRecipes((prev) => ({ ...prev, [`${saved.from_id}->${saved.to_id}`]: saved }));
+      setBusy("Transition recipe saved.");
+      setTimeout(() => setBusy(""), 1800);
+    } catch (e) { setError(String(e)); }
+  }, [leadDeck?.trackId, resolvedQueuedTrack?.id, nextDeck?.trackId, mixStyle, mixBars]);
+
+  const deleteRecipe = useCallback(async () => {
+    const fromId = leadDeck?.trackId;
+    const toId = resolvedQueuedTrack?.id || nextDeck?.trackId;
+    if (!fromId || !toId) return;
+    try {
+      await api(`/transitions/${encodeURIComponent(fromId)}/${encodeURIComponent(toId)}`, {
+        method: "DELETE",
+      });
+      setRecipes((prev) => {
+        const next = { ...prev };
+        delete next[`${fromId}->${toId}`];
+        return next;
+      });
+      setBusy("Transition recipe cleared.");
+      setTimeout(() => setBusy(""), 1800);
+    } catch (e) { setError(String(e)); }
+  }, [leadDeck?.trackId, resolvedQueuedTrack?.id, nextDeck?.trackId]);
+
+  const reorderQueue = useCallback((fromIdx, toIdx) => {
+    const curIds = effectiveQueue.map((t) => t.id);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx >= curIds.length || toIdx >= curIds.length || fromIdx === toIdx) return;
+    const next = [...curIds];
+    const [moved] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, moved);
+    setManualQueueIds(next);
+  }, [effectiveQueue]);
+
+  const removeFromQueue = useCallback((trackId) => {
+    if (!trackId) return;
+    setRemovedQueueIds((prev) => {
+      const next = new Set(prev);
+      next.add(trackId);
+      return next;
+    });
+    setManualQueueIds((prev) => (Array.isArray(prev) ? prev.filter((id) => id !== trackId) : prev));
+  }, []);
+
+  const resetQueue = useCallback(() => {
+    setManualQueueIds(null);
+    setRemovedQueueIds(new Set());
+  }, []);
+
+  const exportMixtape = useCallback(async () => {
+    if (exportingMixtape) return;
+    const seen = new Set();
+    const list = [];
+    for (const t of [currentTrack, resolvedQueuedTrack, ...effectiveQueue]) {
+      if (!t?.id || seen.has(t.id)) continue;
+      const full = tracks.find((x) => x.id === t.id) || t;
+      if (full.size > 0) {
+        seen.add(full.id);
+        list.push(full);
+      }
+    }
+    if (!list.length) {
+      setError("No playable tracks in queue to export.");
+      return;
+    }
+    setError("");
+    setExportingMixtape({ stage: "decoding", pct: 0 });
+    try {
+      const { blob, duration, trackCount } = await renderMixtape(list, {
+        style: mixStyle,
+        bars: mixBars,
+        recipes,
+        onProgress: (p) => setExportingMixtape(p),
+      });
+      downloadBlob(blob, "dj-mixtape.wav");
+      setBusy(`Exported ${trackCount}-track mixtape (${Math.round(duration)}s) as WAV.`);
+      setTimeout(() => setBusy(""), 3000);
+    } catch (e) {
+      setError(`Mixtape export failed: ${String(e)}`);
+    } finally {
+      setExportingMixtape(null);
+    }
+  }, [exportingMixtape, currentTrack, resolvedQueuedTrack, effectiveQueue, tracks, mixStyle, mixBars, recipes]);
+
+  latest.current.recipes = recipes;
+  latest.current.effectiveQueue = effectiveQueue;
+  latest.current.removedQueueIds = removedQueueIds;
 
   const deckView = (i) => (
     <DeckView
@@ -1000,6 +1470,20 @@ export default function App() {
       <div className={`app ${focusMode ? "focus-mode" : ""}`}>
       <header>
         <h1 data-text="YouTube DJ">YouTube DJ</h1>
+        <div className="mode-switch" role="tablist" aria-label="View mode">
+          <button
+            role="tab"
+            aria-selected={viewMode === "mix"}
+            className={viewMode === "mix" ? "on" : ""}
+            onClick={() => setViewMode("mix")}
+          >MIX MODE</button>
+          <button
+            role="tab"
+            aria-selected={viewMode === "decks"}
+            className={viewMode === "decks" ? "on" : ""}
+            onClick={() => setViewMode("decks")}
+          >PRO DECKS</button>
+        </div>
         {!ready && <button className="primary" onClick={initAudio}>Enable Audio</button>}
         {ready && <span className="live-badge">Audio live</span>}
         <span className="hint">Only download audio you have rights to use.</span>
@@ -1032,6 +1516,47 @@ export default function App() {
 
       {focusMode && <UtilityRow {...utilityProps} focusMode />}
 
+      {viewMode === "mix" && (
+        <SpotifyMixView
+          ready={ready}
+          onStartMix={startSpotifyMix}
+          leadDeck={leadDeck}
+          leadAnalysis={analyses[leadIndex]}
+          leadWaveform={waves[leadIndex]}
+          leadSections={sections[leadIndex]}
+          leadMarks={mixHints.marks[leadIndex]}
+          nextDeck={nextDeck}
+          nextAnalysis={analyses[nextIndex]}
+          queuedTrack={resolvedQueuedTrack}
+          autoDj={autoDj}
+          setAutoDj={setAutoDj}
+          autoMixing={autoMixing}
+          mixProgress={mixProgress}
+          countdownSec={countdownSec}
+          mixStyle={mixStyle}
+          setMixStyle={setMixStyle}
+          mixBars={mixBars}
+          setMixBars={setMixBars}
+          onMixNow={() => startAutoMix(leadIndex)}
+          onSkipNext={skipAutoQueue}
+          onTogglePlay={() => { leadDeck.toggle(); setDeckState((x) => x + 1); }}
+          onSeekLead={(sec) => { leadDeck.seek(sec); setDeckState((x) => x + 1); }}
+          meterTap={meterTapRef.current}
+          queue={effectiveQueue}
+          onPlayNext={promoteToNext}
+          onReorderQueue={reorderQueue}
+          onRemoveFromQueue={removeFromQueue}
+          onResetQueue={resetQueue}
+          onExportMixtape={exportMixtape}
+          exportingMixtape={exportingMixtape}
+          recipeSaved={recipeSaved}
+          onSaveRecipe={saveRecipe}
+          onDeleteRecipe={deleteRecipe}
+          harmonicMatch={harmonicMix}
+          trackCount={playableCount}
+        />
+      )}
+
       <LibraryPanel
         urlInputRef={urlInputRef}
         tracks={tracks}
@@ -1055,69 +1580,90 @@ export default function App() {
         removeTrack={stable.removeTrack}
       />
 
-      <div className="deck-switcher" role="tablist" aria-label="Visible deck">
-        {[0, 1].map((i) => (
-          <button
-            key={i}
-            role="tab"
-            aria-selected={mobileDeck === i}
-            className={mobileDeck === i ? "on" : ""}
-            onClick={() => setMobileDeck(i)}
-          >DECK {i === 0 ? "A" : "B"}</button>
-        ))}
-      </div>
+      {viewMode === "decks" && (
+        <>
+          <div className="deck-switcher" role="tablist" aria-label="Visible deck">
+            {[0, 1].map((i) => (
+              <button
+                key={i}
+                role="tab"
+                aria-selected={mobileDeck === i}
+                className={mobileDeck === i ? "on" : ""}
+                onClick={() => setMobileDeck(i)}
+              >DECK {i === 0 ? "A" : "B"}</button>
+            ))}
+          </div>
 
-      <section className={`stage ${narrow ? "single-deck" : ""}`}>
-        {!narrow || mobileDeck === 0 ? deckView(0) : null}
+          {ready && (
+            <BeatGridStrip
+              deckA={decksRef.current?.[0] || EMPTY_DECK}
+              deckB={decksRef.current?.[1] || EMPTY_DECK}
+              analysisA={analyses[0]}
+              analysisB={analyses[1]}
+            />
+          )}
 
-        <MixerPanel
-          cross={cross}
-          ready={ready}
-          applyCross={applyCross}
-          keyA={keyA}
-          keyB={keyB}
-          harmonicMix={harmonicMix}
-          masterVol={masterVol}
-          setMasterGain={setMasterGain}
-          deckGains={deckGains}
-          setChannelGain={setChannelGain}
-          linked={linked}
-          setLinked={setLinked}
-          recording={recording}
-          recSecs={recSecs}
-          toggleRecord={toggleRecord}
-          fmtClock={fmtClock}
-          activeDeck={activeDeck}
-          autoMixing={autoMixing}
-          startAutoMix={startAutoMix}
-          recBlob={recBlob}
-          exporting={exporting}
-          downloadRecording={downloadRecording}
-          discardRecording={discardRecording}
-        />
+          <section className={`stage ${narrow ? "single-deck" : ""}`}>
+            {!narrow || mobileDeck === 0 ? deckView(0) : null}
 
-        {!narrow || mobileDeck === 1 ? deckView(1) : null}
-      </section>
+            <MixerPanel
+              cross={cross}
+              ready={ready}
+              applyCross={applyCross}
+              keyA={keyA}
+              keyB={keyB}
+              harmonicMix={harmonicMix}
+              masterVol={masterVol}
+              setMasterGain={setMasterGain}
+              deckGains={deckGains}
+              setChannelGain={setChannelGain}
+              linked={linked}
+              setLinked={setLinked}
+              recording={recording}
+              recSecs={recSecs}
+              toggleRecord={toggleRecord}
+              fmtClock={fmtClock}
+              activeDeck={activeDeck}
+              autoMixing={autoMixing}
+              startAutoMix={startAutoMix}
+              autoDj={autoDj}
+              setAutoDj={setAutoDj}
+              mixStyle={mixStyle}
+              setMixStyle={setMixStyle}
+              meterTap={meterTapRef.current}
+              mixProgress={mixProgress}
+              queuedTrack={queuedTrack}
+              onSkipQueue={skipAutoQueue}
+              recBlob={recBlob}
+              exporting={exporting}
+              downloadRecording={downloadRecording}
+              discardRecording={discardRecording}
+            />
 
-      <HarmonicPanel
-        targetKey={targetKey}
-        activeBpm={activeBpm}
-        activeCamelot={activeCamelot}
-        wheelKey={wheelKey}
-        setWheelKey={setWheelKey}
-        suggestions={suggestions}
-        loadTrack={stable.loadTrack}
-      />
+            {!narrow || mobileDeck === 1 ? deckView(1) : null}
+          </section>
 
-      <SamplerPanel
-        activeDeck={activeDeck}
-        slices={slices}
-        dual={dual}
-        ready={ready}
-        makeSlices={makeSlices}
-        triggerPad={triggerPad}
-        setDual={setDual}
-      />
+          <HarmonicPanel
+            targetKey={targetKey}
+            activeBpm={activeBpm}
+            activeCamelot={activeCamelot}
+            wheelKey={wheelKey}
+            setWheelKey={setWheelKey}
+            suggestions={suggestions}
+            loadTrack={stable.loadTrack}
+          />
+
+          <SamplerPanel
+            activeDeck={activeDeck}
+            slices={slices}
+            dual={dual}
+            ready={ready}
+            makeSlices={makeSlices}
+            triggerPad={triggerPad}
+            setDual={setDual}
+          />
+        </>
+      )}
 
       {!focusMode && <UtilityRow {...utilityProps} />}
 

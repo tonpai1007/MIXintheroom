@@ -121,6 +121,37 @@ class DbTests(unittest.TestCase):
         db.save_session({"cross": 0.8})
         self.assertEqual(db.get_session(), {"cross": 0.8})
 
+    def test_transitions_crud(self):
+        self.assertEqual(db.list_transitions(), [])
+        self.assertIsNone(db.get_transition("a", "b"))
+
+        created = db.upsert_transition("a", "b", style="bass-swap", bars=16, cue_out=120.5, cue_in=16.0)
+        self.assertEqual(created["from_id"], "a")
+        self.assertEqual(created["to_id"], "b")
+        self.assertEqual(created["style"], "bass-swap")
+        self.assertEqual(created["bars"], 16)
+        self.assertEqual(created["cue_out"], 120.5)
+        self.assertEqual(created["cue_in"], 16.0)
+        self.assertTrue(created["updated_at"])
+
+        # Upsert updates existing pair cleanly.
+        updated = db.upsert_transition("a", "b", style="vocal-swap", bars=8)
+        self.assertEqual(updated["style"], "vocal-swap")
+        self.assertEqual(updated["bars"], 8)
+        self.assertIsNone(updated["cue_out"])
+        self.assertIsNone(updated["cue_in"])
+
+        db.upsert_transition("b", "c")
+        listed = db.list_transitions()
+        self.assertEqual(len(listed), 2)
+        pairs = {(r["from_id"], r["to_id"]) for r in listed}
+        self.assertEqual(pairs, {("a", "b"), ("b", "c")})
+
+        self.assertTrue(db.delete_transition("a", "b"))
+        self.assertFalse(db.delete_transition("a", "b"))
+        self.assertIsNone(db.get_transition("a", "b"))
+        self.assertEqual(len(db.list_transitions()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

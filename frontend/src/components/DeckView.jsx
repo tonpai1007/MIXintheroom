@@ -19,6 +19,15 @@ function DeckView({ index, deck, analysis, waveform, active, onActivate, onAnaly
   const hasTrack = !!deck.buffer;
   const db = (v) => `${v > 0 ? "+" : ""}${v}`;
 
+  const nudge = (dir) => {
+    if (deck.bpm && typeof deck.beatJump === "function") {
+      deck.beatJump(dir * 0.25);
+    } else {
+      deck.seek(deck.position() + dir * 0.04);
+    }
+    rerender();
+  };
+
   return (
     <div
       className={`deck ${index === 0 ? "deck-a" : "deck-b"} ${active ? "active" : ""} ${hasTrack ? "" : "empty"}`}
@@ -80,7 +89,25 @@ function DeckView({ index, deck, analysis, waveform, active, onActivate, onAnaly
             {deck.playing ? "PAUSE" : "PLAY"}
           </button>
           <button disabled={!hasTrack} onClick={() => { deck.seek(0); rerender(); }} title="Return to start">CUE</button>
-          <button onClick={() => onSync(index)} disabled={!hasTrack || !deck.bpm}>SYNC</button>
+          <div className="sync-nudge">
+            <button
+              type="button"
+              className="nudge"
+              disabled={!hasTrack}
+              onClick={() => nudge(-1)}
+              aria-label="Nudge beat backward"
+              title="Nudge phase back (-1/4 beat)"
+            >-</button>
+            <button onClick={() => onSync(index)} disabled={!hasTrack || !deck.bpm}>SYNC</button>
+            <button
+              type="button"
+              className="nudge"
+              disabled={!hasTrack}
+              onClick={() => nudge(1)}
+              aria-label="Nudge beat forward"
+              title="Nudge phase forward (+1/4 beat)"
+            >+</button>
+          </div>
           <button
             className={deck.keyLock ? "on" : ""}
             onClick={async () => { await deck.setKeyLock(!deck.keyLock); rerender(); }}

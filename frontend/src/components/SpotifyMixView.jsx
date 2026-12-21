@@ -15,6 +15,14 @@ const STYLES = [
 ];
 
 const BAR_OPTIONS = [4, 8, 16];
+const PAD_KEYS = ["Q", "W", "E", "R", "A", "S", "D", "F"];
+const SHORT_PART = { intro: "INTRO", build: "BUILD", drop: "DROP", breakdown: "BRK", groove: "GRV", outro: "OUT" };
+const HOLD_FX = [
+  { id: "echo-out", label: "ECHO OUT" },
+  { id: "hpf-sweep", label: "HPF SWEEP" },
+  { id: "loop-4", label: "4-BEAT LOOP" },
+  { id: "bass-drop", label: "BASS DROP" },
+];
 
 function phaseLabel(mixProgress) {
   const phase = String(mixProgress?.phase || "").toLowerCase();
@@ -68,11 +76,22 @@ export default function SpotifyMixView({
   recipeSaved = false,
   onSaveRecipe = null,
   onDeleteRecipe = null,
+  onOpenHelp = null,
+  leadCues = {},
+  onJumpCue = null,
+  onSetCue = null,
+  activePad = null,
+  onTriggerPad = null,
+  onPreviewMix = null,
+  activeFx = null,
+  onHoldFxStart = null,
+  onHoldFxEnd = null,
 }) {
   const mixMeterRef = useRef(null);
   const kickMeterRef = useRef(null);
   const [dragIdx, setDragIdx] = useState(null);
   const [dragOverIdx, setDragOverIdx] = useState(null);
+  const [showSettings, setShowSettings] = useState(false);
 
   const isActive = Boolean(ready && leadDeck?.buffer);
 
@@ -214,6 +233,33 @@ export default function SpotifyMixView({
             />
           </div>
 
+          {onJumpCue && (
+            <div className="mix-cues" role="group" aria-label="Song parts and hot cues 1 to 8">
+              {Array.from({ length: 8 }, (_, i) => {
+                const t = leadCues?.[i];
+                const part = t != null
+                  ? leadSections?.find((s) => Math.abs(s.start - t) < 0.05)?.label || null
+                  : null;
+                const label = t != null
+                  ? (part ? SHORT_PART[part] || part.toUpperCase() : fmtClock(t))
+                  : `${(i + 1) * 10}%`;
+                return (
+                  <button
+                    key={i}
+                    type="button"
+                    className={t != null ? "set" : ""}
+                    data-part={part || undefined}
+                    onClick={(e) => (e.shiftKey && onSetCue ? onSetCue(i) : onJumpCue(i))}
+                    title={t != null ? `Key ${i + 1}: jump to ${part || fmtClock(t)} (Shift+click to overwrite)` : `Key ${i + 1}: jump to ${(i + 1) * 10}% (Shift+click to save cue)`}
+                  >
+                    <b>{i + 1}</b>
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <div className="mix-now-controls">
             <button
               type="button"
@@ -302,7 +348,7 @@ export default function SpotifyMixView({
             </div>
           )}
 
-          <div className="bridge-actions">
+          <div className={`bridge-actions ${onPreviewMix ? "has-preview" : ""}`}>
             <button
               type="button"
               className="primary bridge-mix-now"
@@ -311,6 +357,17 @@ export default function SpotifyMixView({
             >
               {autoMixing ? "MIXING..." : "MIX NOW"}
             </button>
+            {onPreviewMix && (
+              <button
+                type="button"
+                className="bridge-preview-btn"
+                disabled={!ready || autoMixing || trackCount < 2}
+                onClick={() => onPreviewMix()}
+                title="Jump to outro - 4s and audition the transition now"
+              >
+                PREVIEW MIX
+              </button>
+            )}
             <button
               type="button"
               className={`bridge-autodj ${autoDj ? "on" : ""}`}
@@ -320,7 +377,17 @@ export default function SpotifyMixView({
             </button>
           </div>
 
-          {leadDeck && queuedTrack && (onSaveRecipe || onDeleteRecipe) && (
+          <div className="bridge-settings-row">
+            <button
+              type="button"
+              className={`mix-settings-toggle ${showSettings ? "on" : ""}`}
+              onClick={() => setShowSettings((v) => !v)}
+            >
+              {showSettings ? "HIDE MIX SETTINGS" : "MIX SETTINGS"}
+            </button>
+          </div>
+
+          {showSettings && leadDeck && queuedTrack && (onSaveRecipe || onDeleteRecipe) && (
             <div className="recipe-actions">
               {recipeSaved ? (
                 <>
@@ -381,41 +448,107 @@ export default function SpotifyMixView({
             </div>
           </div>
 
-          <div className="mix-control-block">
-            <span className="group-label">STYLE</span>
-            <div className="style-pills" role="group" aria-label="Transition style">
-              {STYLES.map((s) => (
-                <button
-                  key={s.value}
-                  type="button"
-                  className={mixStyle === s.value ? "on" : ""}
-                  disabled={autoMixing}
-                  onClick={() => setMixStyle?.(s.value)}
-                >
-                  {s.label}
-                </button>
-              ))}
-            </div>
-          </div>
+          {showSettings && (
+            <>
+              <div className="mix-control-block">
+                <span className="group-label">STYLE</span>
+                <div className="style-pills" role="group" aria-label="Transition style">
+                  {STYLES.map((s) => (
+                    <button
+                      key={s.value}
+                      type="button"
+                      className={mixStyle === s.value ? "on" : ""}
+                      disabled={autoMixing}
+                      onClick={() => setMixStyle?.(s.value)}
+                    >
+                      {s.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-          <div className="mix-control-block">
-            <span className="group-label">BARS</span>
-            <div className="bars-pills" role="group" aria-label="Transition length in bars">
-              {BAR_OPTIONS.map((b) => (
-                <button
-                  key={b}
-                  type="button"
-                  className={mixBars === b ? "on" : ""}
-                  disabled={autoMixing}
-                  onClick={() => setMixBars?.(b)}
-                >
-                  {b} BARS
-                </button>
-              ))}
-            </div>
-          </div>
+              <div className="mix-control-block">
+                <span className="group-label">BARS</span>
+                <div className="bars-pills" role="group" aria-label="Transition length in bars">
+                  {BAR_OPTIONS.map((b) => (
+                    <button
+                      key={b}
+                      type="button"
+                      className={mixBars === b ? "on" : ""}
+                      disabled={autoMixing}
+                      onClick={() => setMixBars?.(b)}
+                    >
+                      {b} BARS
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
         </div>
       </div>
+
+      {onTriggerPad && (
+        <div className="mix-sampler-strip" role="group" aria-label="Quick sampler pads Q to F">
+          <span className="mix-eyebrow">SAMPLE PADS</span>
+          <div className="mix-sampler-pads">
+            {PAD_KEYS.map((keyCap, i) => (
+              <button
+                key={keyCap}
+                type="button"
+                className={activePad === i ? "hit" : ""}
+                onMouseDown={() => onTriggerPad(i)}
+                title={`Trigger slice ${i + 1} (key ${keyCap})`}
+              >
+                <span>{i + 1}</span>
+                <kbd className="pad-key">{keyCap}</kbd>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {onHoldFxStart && (
+        <div className="mix-fx-strip" role="group" aria-label="Hold-to-trigger live FX pads">
+          <span className="mix-eyebrow">HOLD FX</span>
+          <div className="mix-fx-pads">
+            {HOLD_FX.map((fx) => {
+              const isHit = activeFx === fx.id;
+              return (
+                <button
+                  key={fx.id}
+                  type="button"
+                  className={isHit ? "hit" : ""}
+                  aria-pressed={isHit}
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    onHoldFxStart(fx.id);
+                  }}
+                  onPointerUp={() => onHoldFxEnd?.(fx.id)}
+                  onPointerLeave={() => {
+                    if (isHit) onHoldFxEnd?.(fx.id);
+                  }}
+                  onPointerCancel={() => onHoldFxEnd?.(fx.id)}
+                  onKeyDown={(e) => {
+                    if ((e.key === " " || e.key === "Enter") && !e.repeat) {
+                      e.preventDefault();
+                      onHoldFxStart(fx.id);
+                    }
+                  }}
+                  onKeyUp={(e) => {
+                    if (e.key === " " || e.key === "Enter") {
+                      e.preventDefault();
+                      onHoldFxEnd?.(fx.id);
+                    }
+                  }}
+                >
+                  {fx.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* UP NEXT QUEUE */}
       <div className="mix-queue">
@@ -426,7 +559,7 @@ export default function SpotifyMixView({
               {upcoming.length > 0 ? `Next ${upcoming.length} · drag or use arrows to reorder` : "Queue empty"}
             </span>
           </div>
-          {(onResetQueue || onExportMixtape) && (
+          {showSettings && (onResetQueue || onExportMixtape) && (
             <div className="mix-queue-tools">
               {onResetQueue && (
                 <button
@@ -454,7 +587,7 @@ export default function SpotifyMixView({
           )}
         </div>
 
-        {arcPoints && (
+        {showSettings && arcPoints && (
           <div className="energy-arc" aria-label={`BPM energy arc from ${arcPoints.minBpm} to ${arcPoints.maxBpm} BPM`}>
             <div className="energy-arc-head">
               <span className="group-label">ENERGY ARC</span>
@@ -587,6 +720,13 @@ export default function SpotifyMixView({
               );
             })}
           </ul>
+        )}
+      </div>
+
+      <div className="mix-keybar">
+        <span>Keys: <kbd>0</kbd>-<kbd>9</kbd> jump song parts · <kbd>Q</kbd>-<kbd>F</kbd> sample pads · <kbd>Space</kbd> play · <kbd>←</kbd>/<kbd>→</kbd> ±5s · <kbd>M</kbd> mix now</span>
+        {onOpenHelp && (
+          <button type="button" className="mix-help-link" onClick={onOpenHelp}>ALL KEYS (?)</button>
         )}
       </div>
     </section>

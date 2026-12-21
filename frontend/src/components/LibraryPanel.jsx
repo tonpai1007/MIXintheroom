@@ -1,5 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 
+const fmtDuration = (sec) => {
+  const n = Number(sec);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const s = Math.floor(n);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
+
 function LibraryPanel({
   tracks,
   visibleTracks,
@@ -15,12 +22,19 @@ function LibraryPanel({
   download,
   busy,
   ready,
+  enrichingId,
   fmtSize,
+  mixMode = false,
+  playTrackNow = null,
   loadTrack,
   downloadLocal,
   redownloadTrack,
   enrichTrack,
   removeTrack,
+  searchResults = [],
+  searching = false,
+  onDownloadUrl = null,
+  onClearSearchResults = null,
 }) {
   const [confirmId, setConfirmId] = useState(null);
   const confirmTimer = useRef(null);
@@ -43,16 +57,63 @@ function LibraryPanel({
         <div className="urlbar">
           <input
             ref={urlInputRef}
-            aria-label="YouTube URL"
-            placeholder="Paste a YouTube URL…"
+            id="yt-url"
+            name="yt-url"
+            aria-label="YouTube URL or song search"
+            placeholder="Paste a YouTube URL or search song / artist…"
             value={url}
             onChange={(e) => setUrl(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && download()}
           />
-          <button className="primary" onClick={download} disabled={!!busy}>Download</button>
+          <button className="primary" onClick={download} disabled={!!busy || searching}>
+            {searching ? "Searching…" : url.trim().startsWith("http") || !url.trim() ? "Download" : "Search"}
+          </button>
         </div>
+        {searchResults.length > 0 && (
+          <div className="yt-search-results" role="region" aria-label="YouTube search results">
+            <div className="yt-search-head">
+              <span className="mix-eyebrow">YOUTUBE SEARCH · {searchResults.length} RESULTS</span>
+              {onClearSearchResults && (
+                <button
+                  type="button"
+                  className="yt-search-clear danger"
+                  onClick={onClearSearchResults}
+                >
+                  CLEAR
+                </button>
+              )}
+            </div>
+            <ul className="yt-search-list">
+              {searchResults.map((r, idx) => {
+                const dur = fmtDuration(r.duration);
+                return (
+                  <li className="yt-search-item" key={r.id || r.url || idx}>
+                    <div className="yt-search-info">
+                      <span className="yt-search-title" title={r.title}>{r.title}</span>
+                      <span className="yt-search-meta">
+                        {r.uploader || "YouTube"}
+                        {dur ? ` · ${dur}` : ""}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="primary yt-search-dl"
+                      disabled={!!busy}
+                      aria-label={`Download ${r.title}`}
+                      onClick={() => onDownloadUrl?.(r.url)}
+                    >
+                      DOWNLOAD
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
         <div className="library-controls">
           <input
+            id="library-search"
+            name="library-search"
             aria-label="Search library by title or artist"
             placeholder="Search by title or artist…"
             value={search}
@@ -60,7 +121,7 @@ function LibraryPanel({
           />
           <label className="sort">
             Sort
-            <select value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
+            <select id="library-sort" name="library-sort" value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
               <option value="title">Title</option>
               <option value="bpm">BPM</option>
               <option value="key">Key</option>
@@ -78,11 +139,12 @@ function LibraryPanel({
                   role="button"
                   tabIndex={0}
                   title={t.title || t.id}
-                  onClick={() => loadTrack(t, activeDeck)}
+                  onClick={() => (mixMode && playTrackNow ? playTrackNow(t) : loadTrack(t, activeDeck))}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      loadTrack(t, activeDeck);
+                      if (mixMode && playTrackNow) playTrackNow(t);
+                      else loadTrack(t, activeDeck);
                     }
                   }}
                 >{t.title || t.id}</span>
@@ -101,27 +163,39 @@ function LibraryPanel({
                 {t.size ? <span className="badge" title={t.file ? `Local file: ${t.file}` : "Local file"}>{fmtSize(t.size)}</span> : null}
               </div>
               <div className="track-actions">
-                <button onClick={() => loadTrack(t, 0)} disabled={!t.size} aria-label={`Load ${t.title || t.id} to deck A`} title={!t.size ? "Audio file missing" : "Load to deck A"}>TO A</button>
-                <button onClick={() => loadTrack(t, 1)} disabled={!t.size} aria-label={`Load ${t.title || t.id} to deck B`} title={!t.size ? "Audio file missing" : "Load to deck B"}>TO B</button>
+                {mixMode && playTrackNow ? (
+                  <button
+                    className="primary"
+                    onClick={() => playTrackNow(t)}
+                    disabled={!t.size}
+                    aria-label={`Play ${t.title || t.id}`}
+                    title={!t.size ? "Audio file missing" : "Play now in Mix Mode"}
+                  >PLAY</button>
+                ) : (
+                  <>
+                    <button onClick={() => loadTrack(t, 0)} disabled={!t.size} aria-label={`Load ${t.title || t.id} to deck A`} title={!t.size ? "Audio file missing" : "Load to deck A"}>TO A</button>
+                    <button onClick={() => loadTrack(t, 1)} disabled={!t.size} aria-label={`Load ${t.title || t.id} to deck B`} title={!t.size ? "Audio file missing" : "Load to deck B"}>TO B</button>
+                  </>
+                )}
                 {!t.size ? (
                   t.source_url ? (
-                    <button className="primary" onClick={() => redownloadTrack(t)} disabled={!!busy} aria-label={`Re-download ${t.title || t.id}`} title={`Re-download from ${t.source_url}`}>RE-DL</button>
+                    <button className="primary" onClick={() => redownloadTrack(t)} disabled={!!busy} aria-label={`RE-DL: Re-download ${t.title || t.id}`} title={`Re-download from ${t.source_url}`}>RE-DL</button>
                   ) : null
                 ) : (
-                  <button onClick={() => downloadLocal(t)} disabled={!ready} aria-label={`Download local file for ${t.title || t.id}`} title="Download the local audio file">DL</button>
+                  <button onClick={() => downloadLocal(t)} disabled={!ready} aria-label={`DL: Download local file for ${t.title || t.id}`} title="Download the local audio file">DL</button>
                 )}
                 <button
                   onClick={() => enrichTrack(t.id)}
-                  disabled={!!busy}
-                  aria-label={`Look up ${t.title || t.id} on MusicBrainz`}
+                  disabled={enrichingId === t.id}
+                  aria-label={`MB: Look up ${t.title || t.id} on MusicBrainz`}
                   title="Look up canonical metadata on MusicBrainz"
-                >MB</button>
+                >{enrichingId === t.id ? "…" : "MB"}</button>
                 <button
                   className="danger"
                   onClick={() => confirmDelete(t.id, t.title || t.id)}
                   aria-label={confirmId === t.id
-                    ? `Confirm delete ${t.title || t.id}`
-                    : `Delete ${t.title || t.id}`}
+                    ? `SURE?: Confirm delete ${t.title || t.id}`
+                    : `DEL: Delete ${t.title || t.id}`}
                   title={confirmId === t.id ? "Click again to delete" : "Delete track"}
                 >{confirmId === t.id ? "SURE?" : "DEL"}</button>
               </div>

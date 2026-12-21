@@ -8,7 +8,7 @@ import {
   pickTransitionTrigger,
   orderMixQueue,
 } from "../automix.js";
-import { createMeterTap } from "../engine.js";
+import { Deck, createMeterTap } from "../engine.js";
 import { encodeWavPCM16, planMixtapeTimeline } from "../mixtapeExport.js";
 
 describe("matchBpm", () => {
@@ -583,5 +583,37 @@ describe("mixtapeExport", () => {
     // frame 3 = (1, -1) -> (32767, -32768)
     expect(view.getInt16(56, true)).toBe(32767);
     expect(view.getInt16(58, true)).toBe(-32768);
+  });
+});
+
+describe("Deck hold-to-trigger FX", () => {
+  it("engages and releases echo-out, hpf-sweep, loop-4, and bass-drop", () => {
+    const mockDeck = {
+      setEcho: vi.fn(),
+      setFilter: vi.fn(),
+      setLoop: vi.fn(),
+      clearLoop: vi.fn(),
+      setEQ: vi.fn(),
+    };
+
+    Deck.prototype.engageHoldFx.call(mockDeck, "echo-out");
+    expect(mockDeck.setEcho).toHaveBeenCalledWith(0.78);
+    Deck.prototype.releaseHoldFx.call(mockDeck, "echo-out");
+    expect(mockDeck.setEcho).toHaveBeenCalledWith(0);
+
+    Deck.prototype.engageHoldFx.call(mockDeck, "hpf-sweep");
+    expect(mockDeck.setFilter).toHaveBeenCalledWith(0.58);
+    Deck.prototype.releaseHoldFx.call(mockDeck, "hpf-sweep");
+    expect(mockDeck.setFilter).toHaveBeenCalledWith(0);
+
+    Deck.prototype.engageHoldFx.call(mockDeck, "loop-4");
+    expect(mockDeck.setLoop).toHaveBeenCalledWith(4);
+    Deck.prototype.releaseHoldFx.call(mockDeck, "loop-4");
+    expect(mockDeck.clearLoop).toHaveBeenCalledTimes(1);
+
+    Deck.prototype.engageHoldFx.call(mockDeck, "bass-drop");
+    expect(mockDeck.setEQ).toHaveBeenCalledWith("low", -24, null, 0.015);
+    Deck.prototype.releaseHoldFx.call(mockDeck, "bass-drop");
+    expect(mockDeck.setEQ).toHaveBeenCalledWith("low", 0, null, 0.02);
   });
 });

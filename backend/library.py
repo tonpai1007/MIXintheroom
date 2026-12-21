@@ -6,6 +6,7 @@ analysis cache stay on disk.
 import json
 import re
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
@@ -22,6 +23,51 @@ FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 
 class DownloadError(Exception):
     pass
+
+
+def search_youtube(query: str, limit: int = 5) -> list[dict]:
+    """Search YouTube via yt-dlp flat playlist dump and return candidate videos."""
+    cleaned = (query or "").strip()
+    if not cleaned:
+        raise DownloadError("Search query cannot be empty")
+    n = max(1, min(10, int(limit)))
+    cmd = [
+        sys.executable, "-m", "yt_dlp",
+        "--dump-json", "--flat-playlist", "--no-warnings",
+        f"ytsearch{n}:{cleaned}",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired as e:
+        raise DownloadError("YouTube search timed out") from e
+    except OSError as e:
+        raise DownloadError(f"Failed to run yt-dlp: {e}") from e
+
+    if proc.returncode != 0:
+        raise DownloadError(proc.stderr.strip()[-500:] or "yt-dlp search failed")
+
+    results: list[dict] = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        vid = item.get("id")
+        if not vid:
+            continue
+        raw_dur = item.get("duration")
+        duration = float(raw_dur) if isinstance(raw_dur, (int, float)) else None
+        results.append({
+            "id": str(vid),
+            "title": item.get("title") or "Unknown",
+            "uploader": item.get("uploader") or item.get("channel") or "",
+            "duration": duration,
+            "url": f"https://www.youtube.com/watch?v={vid}",
+        })
+    return results
 
 
 def download(url: str, track_id: str | None = None) -> dict:

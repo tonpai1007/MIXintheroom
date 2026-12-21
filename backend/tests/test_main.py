@@ -132,6 +132,63 @@ class ApiRouteTests(unittest.TestCase):
         self.assertEqual(del_res.json(), {"ok": True})
         self.assertEqual(self.client.get("/api/transitions/a/b").status_code, 404)
 
+    def test_search_empty_query_returns_400(self):
+        self.assertEqual(self.client.get("/api/search", params={"q": "   "}).status_code, 400)
+        self.assertEqual(self.client.get("/api/search").status_code, 400)
+
+    def test_search_happy_path_and_limit_clamping(self):
+        fake_results = [
+            {
+                "id": "abc123",
+                "title": "Daft Punk - One More Time",
+                "uploader": "Daft Punk",
+                "duration": 320.0,
+                "url": "https://www.youtube.com/watch?v=abc123",
+            }
+        ]
+        with mock.patch.object(library, "search_youtube", return_value=fake_results) as mocked:
+            res = self.client.get("/api/search", params={"q": "daft punk", "limit": 25})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json(), {"results": fake_results})
+        mocked.assert_called_once_with("daft punk", limit=10)
+
+        with mock.patch.object(library, "search_youtube", return_value=[]) as mocked_low:
+            res_low = self.client.get("/api/search", params={"q": "house", "limit": 0})
+        self.assertEqual(res_low.status_code, 200)
+        mocked_low.assert_called_once_with("house", limit=1)
+
+    def test_search_download_error_returns_502(self):
+        with mock.patch.object(
+            library, "search_youtube", side_effect=library.DownloadError("yt-dlp failed")
+        ):
+            res = self.client.get("/api/search", params={"q": "techno"})
+        self.assertEqual(res.status_code, 502)
+        self.assertIn("yt-dlp failed", res.json()["detail"])
+
+    def test_library_search_youtube_parses_json_lines(self):
+        stdout = (
+            '{"id": "v1", "title": "Track One", "uploader": "Artist A", "duration": 215}\n'
+            '{"id": "v2", "title": "Track Two", "channel": "Artist B", "duration": null}\n'
+        )
+        fake_proc = mock.Mock(returncode=0, stdout=stdout, stderr="")
+        with mock.patch.object(library.subprocess, "run", return_value=fake_proc) as run_mock:
+            items = library.search_youtube("deep house", limit=5)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(
+            items[0],
+            {
+                "id": "v1",
+                "title": "Track One",
+                "uploader": "Artist A",
+                "duration": 215.0,
+                "url": "https://www.youtube.com/watch?v=v1",
+            },
+        )
+        self.assertEqual(items[1]["uploader"], "Artist B")
+        self.assertIsNone(items[1]["duration"])
+        args = run_mock.call_args[0][0]
+        self.assertIn("ytsearch5:deep house", args)
+
 
 if __name__ == "__main__":
     unittest.main()

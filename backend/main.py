@@ -107,6 +107,19 @@ def get_tracks(q: str | None = None, sort: str = "title"):
     return library.list_tracks(q=q, sort=sort)
 
 
+@app.get("/api/search")
+def get_search(q: str = "", limit: int = 5):
+    query = q.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Search query cannot be empty")
+    clamped = max(1, min(10, limit))
+    try:
+        results = library.search_youtube(query, limit=clamped)
+    except library.DownloadError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    return {"results": results}
+
+
 @app.get("/api/session")
 def get_session():
     return db.get_session()

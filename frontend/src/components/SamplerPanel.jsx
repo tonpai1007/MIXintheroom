@@ -1,8 +1,11 @@
 import React from "react";
 
+const PAD_KEYS = ["Q", "W", "E", "R", "A", "S", "D", "F"];
+
 export default function SamplerPanel({
   activeDeck,
   slices,
+  activePad = null,
   dual,
   ready,
   makeSlices,
@@ -13,7 +16,7 @@ export default function SamplerPanel({
     <section className="sampler-panel">
       <div className="section-head">
         <strong>Slice sampler</strong>
-        <span className="hint">Fire one-shot slices from the active deck</span>
+        <span className="hint">Fire one-shot slices — keys Q W E R A S D F</span>
       </div>
       <div className="sampler">
         <button onClick={() => makeSlices(activeDeck)} disabled={!ready}>
@@ -21,7 +24,11 @@ export default function SamplerPanel({
         </button>
         <div className="pads">
           {Array.from({ length: 8 }, (_, i) => (
-            <button key={i} disabled={!slices[i]} aria-label={`Play slice ${i + 1}`} 
+            <button
+              key={i}
+              disabled={!slices[i]}
+              className={activePad === i ? "hit" : ""}
+              aria-label={`Play slice ${i + 1} (key ${PAD_KEYS[i]})`}
               onMouseDown={() => triggerPad(i)}
               onKeyDown={(e) => {
                 if ((e.key === "Enter" || e.key === " ") && !e.repeat) {
@@ -30,7 +37,8 @@ export default function SamplerPanel({
                 }
               }}
             >
-              {i + 1}
+              <span>{i + 1}</span>
+              <kbd className="pad-key">{PAD_KEYS[i]}</kbd>
             </button>
           ))}
         </div>

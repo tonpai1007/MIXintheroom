@@ -404,6 +404,21 @@ export class Deck {
     this.fxDry.gain.setTargetAtTime(1 - a * 0.3, now, 0.02);
   }
 
+  // Momentary hold-to-trigger DJ performance FX.
+  engageHoldFx(name) {
+    if (name === "echo-out") this.setEcho(0.78);
+    else if (name === "hpf-sweep") this.setFilter(0.58);
+    else if (name === "loop-4") this.setLoop(4);
+    else if (name === "bass-drop") this.setEQ("low", -24, null, 0.015);
+  }
+
+  releaseHoldFx(name) {
+    if (name === "echo-out") this.setEcho(0);
+    else if (name === "hpf-sweep") this.setFilter(0);
+    else if (name === "loop-4") this.clearLoop();
+    else if (name === "bass-drop") this.setEQ("low", 0, null, 0.02);
+  }
+
   nextBeat(sec) {
     if (!this.beats.length) return null;
     for (const b of this.beats) if (b > sec + 0.01) return b;

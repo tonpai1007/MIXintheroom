@@ -1,14 +1,14 @@
 import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
-import { Deck, playSlice, createMeterTap } from "./engine.js";
-import { AutoMix, isHarmonic, pickTransitionTrigger, orderMixQueue } from "./automix.js";
+import { playSlice } from "./engine.js";
+import { isHarmonic, pickTransitionTrigger, orderMixQueue } from "./automix.js";
 import { renderMixtape } from "./mixtapeExport.js";
-import { MidiManager, DEFAULT_MAP } from "./midi.js";
 import { loadState, patchState, hydrateState } from "./persistence.js";
 import { Visuals } from "./visuals.js";
 import { Director, cueIndex } from "./director.js";
 import { updateMix, lead } from "./mixState.js";
 import { autoCues, mixPoints } from "./sections.js";
-import { startCyberTheme } from "./cyber.js";
+import { useAudioEngine } from "./hooks/useAudioEngine.js";
+import { useKeyboardControls } from "./hooks/useKeyboardControls.js";
 import LibraryPanel from "./components/LibraryPanel.jsx";
 import DeckView from "./components/DeckView.jsx";
 import MixerPanel from "./components/MixerPanel.jsx";
@@ -52,6 +52,8 @@ const EMPTY_DECK = {
   async setStem() {},
   setStemVolume() {},
   async loadStems() { return []; },
+  engageHoldFx() {},
+  releaseHoldFx() {},
 };
 
 
@@ -99,23 +101,18 @@ async function pollJob(jobId, onStatus) {
 }
 
 export default function App() {
-  const ctxRef = useRef(null);
-  const masterRef = useRef(null);
-  const meterTapRef = useRef(null);
-  const decksRef = useRef(null);
-  const gainsRef = useRef(null);
-  const samplerRef = useRef(null);
-  const automixRef = useRef(null);
-  const midiRef = useRef(null);
   const restoredRef = useRef(false);
   const wasOfflineRef = useRef(false);
   const canvasRef = useRef(null);
   const visualsRef = useRef(null);
   const urlInputRef = useRef(null);
+  const latest = useRef(null);
 
   const [ready, setReady] = useState(false);
   const [tracks, setTracks] = useState([]);
   const [url, setUrl] = useState("");
+  const [searchResults, setSearchResults] = useState([]);
+  const [searching, setSearching] = useState(false);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [cross, setCross] = useState(0);
@@ -146,7 +143,15 @@ export default function App() {
   const [manualQueueIds, setManualQueueIds] = useState(null);
   const [removedQueueIds, setRemovedQueueIds] = useState(() => new Set());
   const [exportingMixtape, setExportingMixtape] = useState(null);
+  const [enrichingId, setEnrichingId] = useState(null);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const helpCloseRef = useRef(null);
+  const [showMixVisuals, setShowMixVisuals] = useState(false);
+  const [activePad, setActivePad] = useState(null);
+  const [activeFx, setActiveFx] = useState(null);
+  const padFlashRef = useRef(null);
   const playedIdsRef = useRef(new Set());
+  const failedPreloadIdsRef = useRef(new Set());
   const autoLoadingRef = useRef(false);
   const [midi, setMidi] = useState({ status: "off", inputs: [] });
   const [linked, setLinked] = useState(false);
@@ -156,7 +161,6 @@ export default function App() {
   const [recSecs, setRecSecs] = useState(0);
   const [recBlob, setRecBlob] = useState(null);
   const [exporting, setExporting] = useState("");
-  const recorderRef = useRef(null);
   const recBlobRef = useRef(null);
   const [visualOn, setVisualOn] = useState(false);
   const [visualBusy, setVisualBusy] = useState(false);
@@ -178,6 +182,40 @@ export default function App() {
   const [mobileDeck, setMobileDeck] = useState(0);
   const [narrow, setNarrow] = useState(() =>
     typeof window !== "undefined" && window.matchMedia("(max-width: 820px)").matches);
+
+  const {
+    ctxRef, masterRef, decksRef, gainsRef, samplerRef, meterTapRef,
+    recorderRef, automixRef, midiRef, initAudio, applyCross,
+  } = useAudioEngine({
+    onCross: (v) => setCross(v),
+    onAutoMixInfo: ({ harmonic, targetBpm, to, canBeatmatch }) => {
+      setAutoMixTo(to);
+      if (!canBeatmatch) {
+        setBusy("AutoMix: BPM gap too wide — crossfading without beatmatch");
+      } else {
+        setBusy(harmonic
+          ? `AutoMix: harmonic, syncing to ${targetBpm.toFixed(1)} BPM`
+          : `AutoMix: keys not compatible — syncing to ${targetBpm.toFixed(1)} BPM anyway`);
+      }
+    },
+    onAutoMixDone: ({ to }) => {
+      if (typeof to === "number") setActiveDeck(to);
+      setAutoMixing(false);
+      setAutoMixTo(null);
+      setMixProgress(null);
+      setBusy("");
+      setDeckState((x) => x + 1);
+    },
+    onAutoMixEq: (idx, band, val) => setEqs((prev) => prev.map((e, j) => (j === idx ? { ...e, [band]: val } : e))),
+    onAutoMixProgress: (p) => setMixProgress(p),
+    onMidiAction: (action, value) => latest.current?.handleMidi(action, value),
+    onMidiStatus: (s) => setMidi(s),
+    onReady: () => setReady(true),
+  });
+
+  useEffect(() => {
+    if (helpOpen) helpCloseRef.current?.focus();
+  }, [helpOpen]);
 
   const refreshTracks = useCallback(async () => {
     try { setTracks(await api("/tracks")); } catch (e) { setError(String(e)); }
@@ -291,72 +329,6 @@ export default function App() {
     return () => { cancelled = true; next.destroy(); };
   }, [focusMode]);
 
-  const initAudio = () => {
-    if (ctxRef.current) {
-      return {
-        ctx: ctxRef.current,
-        decks: decksRef.current,
-        gains: gainsRef.current,
-        automix: automixRef.current,
-      };
-    }
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const master = ctx.createGain();
-    const limiter = ctx.createDynamicsCompressor();
-    limiter.threshold.value = -2;
-    limiter.knee.value = 6;
-    limiter.ratio.value = 12;
-    limiter.attack.value = 0.003;
-    limiter.release.value = 0.15;
-    master.connect(limiter);
-    limiter.connect(ctx.destination);
-    meterTapRef.current = createMeterTap(ctx, limiter);
-    startCyberTheme(ctx, master);
-    const gL = ctx.createGain(), gR = ctx.createGain();
-    gL.connect(master); gR.connect(master);
-    const dL = new Deck(ctx, gL), dR = new Deck(ctx, gR);
-    const sampler = ctx.createGain(); sampler.connect(master);
-    // Record tap on the master bus (post-limiter so recordings do not clip).
-    const recDest = ctx.createMediaStreamDestination();
-    limiter.connect(recDest);
-    recorderRef.current = { dest: recDest, recorder: null, chunks: [], startAt: 0 };
-    ctxRef.current = ctx; masterRef.current = master;
-    decksRef.current = [dL, dR];
-    gainsRef.current = [gL, gR];
-    samplerRef.current = sampler;
-
-    automixRef.current = new AutoMix(
-      ctx, [dL, dR], [gL, gR],
-      (v) => setCross(v),
-      ({ harmonic, targetBpm, to, canBeatmatch }) => {
-        setAutoMixTo(to);
-        if (!canBeatmatch) {
-          setBusy("AutoMix: BPM gap too wide — crossfading without beatmatch");
-        } else {
-          setBusy(harmonic
-            ? `AutoMix: harmonic, syncing to ${targetBpm.toFixed(1)} BPM`
-            : `AutoMix: keys not compatible — syncing to ${targetBpm.toFixed(1)} BPM anyway`);
-        }
-      },
-      ({ to }) => {
-        if (typeof to === "number") setActiveDeck(to);
-        setAutoMixing(false);
-        setAutoMixTo(null);
-        setMixProgress(null);
-        setBusy("");
-        setDeckState((x) => x + 1);
-      },
-      (idx, band, val) => setEqs((prev) => prev.map((e, j) => (j === idx ? { ...e, [band]: val } : e))),
-      (p) => setMixProgress(p)
-    );
-
-    midiRef.current = new MidiManager((action, value) => handleMidi(action, value), (s) => setMidi(s));
-    midiRef.current.map = { ...DEFAULT_MAP };
-
-    setReady(true);
-    return { ctx, decks: [dL, dR], gains: [gL, gR], automix: automixRef.current };
-  };
-
   const handleMidi = (action, value) => {
     const decks = decksRef.current;
     if (!decks) return;
@@ -373,41 +345,18 @@ export default function App() {
     setDeckState((x) => x + 1);
   };
 
-  useEffect(() => {
-    const onKey = (e) => {
-      if (e.key === "Escape") { setFocusMode(false); return; }
-      const tag = e.target?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) return;
-      if (!decksRef.current) return;
-      if (e.code === "Space") {
-        e.preventDefault();
-        decksRef.current[activeDeck].toggle();
-        setDeckState((x) => x + 1);
-      }
-      if (e.key === "1") setActiveDeck(0);
-      if (e.key === "2") setActiveDeck(1);
-      if (e.key === "[") {
-        e.preventDefault();
-        decksRef.current[activeDeck].beatJump(-4);
-        setDeckState((x) => x + 1);
-      }
-      if (e.key === "]") {
-        e.preventDefault();
-        decksRef.current[activeDeck].beatJump(4);
-        setDeckState((x) => x + 1);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [activeDeck]);
-
-  const applyCross = (v, store = true) => {
-    setCross(v);
-    const [gL, gR] = gainsRef.current;
-    gL.gain.setTargetAtTime(Math.cos((v * Math.PI) / 2), ctxRef.current.currentTime, 0.01);
-    gR.gain.setTargetAtTime(Math.sin((v * Math.PI) / 2), ctxRef.current.currentTime, 0.01);
-    if (store) patchState({ cross: v });
-  };
+  useKeyboardControls({
+    decksRef,
+    activeDeck,
+    setActiveDeck,
+    setHelpOpen,
+    setFocusMode,
+    setCues,
+    setDeckState,
+    latestRef: latest,
+    loadState,
+    patchState,
+  });
 
   const setRateFor = (index, rate) => {
     const decks = decksRef.current;
@@ -682,17 +631,20 @@ export default function App() {
     });
   }, [ready, tracks, sessionReady]);
 
-  const loadTrack = async (track, deckIndex, restore = false) => {
+  const loadTrack = async (track, deckIndex, restore = false, silent = false, autoPlay = false) => {
     if (!decksRef.current) {
-      setError("Enable audio before loading a track.");
-      return;
+      const audio = initAudio();
+      if (audio.ctx.state === "suspended") {
+        await audio.ctx.resume().catch(() => {});
+      }
     }
     const deck = decksRef.current[deckIndex];
     if (!track.size) {
-      setError(`No audio file for "${track.title || track.id}" (it was deleted or never downloaded). Re-download it from the library.`);
-      return;
+      if (!silent) setError(`No audio file for "${track.title || track.id}" (it was deleted or never downloaded). Re-download it from the library.`);
+      return false;
     }
-    setBusy(`${restore ? "Restoring" : "Loading"} ${track.title || track.id}…`);
+    if (!silent) setBusy(`${restore ? "Restoring" : "Loading"} ${track.title || track.id}…`);
+    let ok = false;
     try {
       await deck.load(`${API}/audio/${track.id}`);
       deck.title = track.title || track.id;
@@ -700,9 +652,23 @@ export default function App() {
       deck.activeStem = null;
       deck.stems = null;
       deck.seek(0);
+      ok = true;
+      setSlices((prev) => (prev.length ? prev : deck.slice(8)));
       setStemNames((s) => s.map((x, i) => (i === deckIndex ? [] : x)));
       setStemMix((s) => s.map((x, i) => (i === deckIndex ? {} : x)));
       setDeckState((x) => x + 1);
+
+      if (autoPlay) {
+        decksRef.current[1 - deckIndex]?.pause();
+        applyCross(deckIndex === 0 ? 0 : 1, false);
+        deck.play();
+        setActiveDeck(deckIndex);
+        setDeckState((x) => x + 1);
+        if (track.id) playedIdsRef.current.add(track.id);
+        if (latest.current?.viewMode === "mix") {
+          setAutoDj(true);
+        }
+      }
 
       const saved = loadState();
       const savedCues = (saved.cuesByTrack || {})[track.id] || {};
@@ -754,22 +720,41 @@ export default function App() {
           setDeckState((x) => x + 1);
         }).catch(() => {});
       }
-    } catch (e) { setError(String(e)); }
-    setBusy("");
+    } catch (e) { if (!silent) setError(String(e)); }
+    if (!silent) setBusy("");
+    return ok;
   };
 
-  const download = async () => {
-    if (!url.trim()) return;
+  const downloadUrl = async (targetUrl) => {
+    const trimmed = (targetUrl || "").trim();
+    if (!trimmed) return;
     setBusy("Downloading from YouTube…"); setError("");
     try {
       await api("/download", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url }),
+        body: JSON.stringify({ url: trimmed }),
       });
-      setUrl(""); await refreshTracks();
+      setUrl("");
+      setSearchResults([]);
+      await refreshTracks();
     } catch (e) { setError(String(e)); }
     setBusy("");
+  };
+
+  const download = async () => {
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    if (/^https?:\/\//i.test(trimmed)) {
+      await downloadUrl(trimmed);
+      return;
+    }
+    setSearching(true); setError("");
+    try {
+      const res = await api(`/search?q=${encodeURIComponent(trimmed)}&limit=5`);
+      setSearchResults(res.results || []);
+    } catch (e) { setError(String(e)); }
+    setSearching(false);
   };
 
   const downloadLocal = async (t) => {
@@ -847,13 +832,25 @@ export default function App() {
   };
 
   const triggerPad = (index) => {
-    const targets = dual ? [0, 1] : [activeDeck];
+    if (!decksRef.current || !ctxRef.current) return;
+    let targets = dual ? [0, 1] : [activeDeck];
+    if (!dual && !decksRef.current[activeDeck]?._activeBuffer()) {
+      const fallback = 1 - activeDeck;
+      if (decksRef.current[fallback]?._activeBuffer()) targets = [fallback];
+    }
+    let fired = false;
     for (const i of targets) {
       const deck = decksRef.current[i];
       const buffer = deck?._activeBuffer();
       if (!buffer) continue;
       const len = deck.duration / 8;
       playSlice(ctxRef.current, samplerRef.current, buffer, index * len, len, deck.rate);
+      fired = true;
+    }
+    if (fired) {
+      setActivePad(index);
+      clearTimeout(padFlashRef.current);
+      padFlashRef.current = setTimeout(() => setActivePad(null), 140);
     }
   };
 
@@ -936,15 +933,20 @@ export default function App() {
   };
 
   const enrichTrack = async (id) => {
+    setEnrichingId(id);
     setBusy("Looking up MusicBrainz…");
     setError("");
     try {
       const updated = await api(`/enrich/${id}`, { method: "POST" });
       setTracks((ts) => ts.map((t) => (t.id === id ? { ...t, ...updated } : t)));
       setBusy("Metadata updated from MusicBrainz.");
-      setTimeout(() => setBusy(""), 2000);
-    } catch (e) { setError(String(e)); }
-    setBusy("");
+      setTimeout(() => setBusy((cur) => (cur === "Metadata updated from MusicBrainz." ? "" : cur)), 2000);
+    } catch (e) {
+      setError(String(e));
+      setBusy("");
+    } finally {
+      setEnrichingId(null);
+    }
   };
 
   // Rebuilt only when the loaded ids change, so memoized panels see a stable Set.
@@ -997,22 +999,27 @@ export default function App() {
   // below are created once and stay referentially stable. That lets the
   // memoized decks and panels skip crossfader moves, AutoMix's 20 Hz fader
   // updates and health pings.
-  const latest = useRef(null);
+  const playTrackNow = (track) => loadTrack(track, 0, false, false, true);
+
   latest.current = {
     analyzeDeck, syncDeck, setRateFor, setEqFor, separateDeck, setStemVolume, stemNames,
-    loadTrack, downloadLocal, redownloadTrack, enrichTrack, removeTrack, download,
-    startAutoMix, tracks, sections, analyses, autoMixing, mixStyle, mixBars,
+    loadTrack, playTrackNow, downloadLocal, redownloadTrack, enrichTrack, removeTrack, download, downloadUrl,
+    handleMidi, startAutoMix, triggerPad, cues, activeDeck, viewMode, tracks, sections, analyses, autoMixing, mixStyle, mixBars,
   };
+
+  useEffect(() => {
+    failedPreloadIdsRef.current.clear();
+  }, [tracks]);
 
   const pickNextAutoTrack = useCallback((leadId) => {
     const cur = latest.current;
-    const allTracks = (cur.tracks || []).filter((t) => t.size > 0);
+    const allTracks = (cur.tracks || []).filter((t) => t.size > 0 && !failedPreloadIdsRef.current.has(t.id));
     if (allTracks.length < 2) return null;
     const loaded = new Set((decksRef.current || []).map((d) => d?.trackId).filter(Boolean));
     const exclude = new Set(loaded);
     for (const id of playedIdsRef.current) exclude.add(id);
     for (const id of cur.removedQueueIds || []) exclude.add(id);
-    const queuedFirst = (cur.effectiveQueue || []).find((t) => t.size > 0 && !exclude.has(t.id));
+    const queuedFirst = (cur.effectiveQueue || []).find((t) => t.size > 0 && !exclude.has(t.id) && !failedPreloadIdsRef.current.has(t.id));
     if (queuedFirst) return queuedFirst;
     const current = allTracks.find((t) => t.id === leadId) || null;
     let picked = orderMixQueue(allTracks, current, exclude, 1)[0];
@@ -1100,7 +1107,7 @@ export default function App() {
         if (nextTrack) {
           autoLoadingRef.current = true;
           try {
-            await loadTrack(nextTrack, 1);
+            await loadTrack(nextTrack, 1, false, true);
             updateQueuedTrack(nextTrack);
           } finally {
             autoLoadingRef.current = false;
@@ -1120,7 +1127,7 @@ export default function App() {
         if (nextTrack) {
           autoLoadingRef.current = true;
           try {
-            await loadTrack(nextTrack, ni);
+            await loadTrack(nextTrack, ni, false, true);
             updateQueuedTrack(nextTrack);
           } finally {
             autoLoadingRef.current = false;
@@ -1153,10 +1160,21 @@ export default function App() {
       if (needsPreload && !autoLoadingRef.current) {
         const nextTrack = pickNextAutoTrack(leadDeck.trackId);
         if (nextTrack) {
+          if (nextTrack.id === nextDeck?.trackId && nextDeck?.buffer) {
+            playedIdsRef.current.delete(nextTrack.id);
+            updateQueuedTrack(nextTrack);
+            return;
+          }
           autoLoadingRef.current = true;
           try {
-            await cur.loadTrack(nextTrack, ni);
-            updateQueuedTrack(nextTrack);
+            const ok = await cur.loadTrack(nextTrack, ni, false, true);
+            if (ok) {
+              playedIdsRef.current.delete(nextTrack.id);
+              updateQueuedTrack(nextTrack);
+            } else {
+              failedPreloadIdsRef.current.add(nextTrack.id);
+              updateQueuedTrack(null);
+            }
           } finally {
             autoLoadingRef.current = false;
           }
@@ -1188,11 +1206,13 @@ export default function App() {
     const call = (name) => (...args) => latest.current[name](...args);
     return {
       loadTrack: call("loadTrack"),
+      playTrackNow: call("playTrackNow"),
       downloadLocal: call("downloadLocal"),
       redownloadTrack: call("redownloadTrack"),
       enrichTrack: call("enrichTrack"),
       removeTrack: call("removeTrack"),
       download: call("download"),
+      downloadUrl: call("downloadUrl"),
     };
   }, []);
   const deckHandlers = useMemo(() => [0, 1].map((i) => ({
@@ -1437,6 +1457,39 @@ export default function App() {
     }
   }, [exportingMixtape, currentTrack, resolvedQueuedTrack, effectiveQueue, tracks, mixStyle, mixBars, recipes]);
 
+  const previewMix = useCallback(async () => {
+    const decks = decksRef.current;
+    if (!decks || !automixRef.current) return;
+    const playing = [0, 1].filter((i) => decks[i]?.playing);
+    const li = playing.length === 1 ? playing[0] : leadIndex;
+    const ni = 1 - li;
+    const deck = decks[li];
+    if (!deck?.buffer) return;
+    const cur = latest.current;
+    const pairRecipe = deck.trackId && decks[ni]?.trackId
+      ? cur.recipes?.[`${deck.trackId}->${decks[ni].trackId}`]
+      : null;
+    const triggerAt = pickTransitionTrigger(
+      deck, cur.sections[li], pairRecipe?.bars ?? cur.mixBars, pairRecipe?.cue_out ?? null
+    ) ?? Math.max(0, deck.duration - 12);
+    deck.seek(Math.max(0, triggerAt - 4));
+    if (!deck.playing) deck.play();
+    setDeckState((x) => x + 1);
+    await cur.startAutoMix(li);
+  }, [leadIndex]);
+
+  const handleHoldFxStart = useCallback((fx) => {
+    leadDeck?.engageHoldFx?.(fx);
+    setActiveFx(fx);
+  }, [leadDeck]);
+
+  const handleHoldFxEnd = useCallback((fx) => {
+    leadDeck?.releaseHoldFx?.(fx);
+    setActiveFx((cur) => (cur === fx ? null : cur));
+  }, [leadDeck]);
+
+  const clearSearchResults = useCallback(() => setSearchResults([]), []);
+
   latest.current.recipes = recipes;
   latest.current.effectiveQueue = effectiveQueue;
   latest.current.removedQueueIds = removedQueueIds;
@@ -1494,13 +1547,28 @@ export default function App() {
           {health && !health.node && <span className="warn">· node missing</span>}
           {health && !health.ffmpeg && <span className="warn">· ffmpeg missing</span>}
         </div>
+        {viewMode === "mix" && (
+          <button
+            className={showMixVisuals ? "on" : ""}
+            onClick={() => setShowMixVisuals((v) => !v)}
+            title="Show/hide live visuals and MIDI"
+          >VISUALS</button>
+        )}
+        <button
+          className={helpOpen ? "on" : ""}
+          onClick={() => setHelpOpen((v) => !v)}
+          aria-label="Help: quick-start and keyboard shortcuts"
+          title="Quick start & keyboard shortcuts (?)"
+        >? HELP</button>
         <button
           className={focusMode ? "on" : ""}
           onClick={() => setFocusMode((v) => !v)}
-          aria-label={focusMode ? "Exit focus mode" : "Enter focus mode"}
+          aria-label={focusMode ? "Exit focus mode" : "Focus mode: hide side panels"}
           title="Hide side panels while mixing (Esc to exit)"
         >{focusMode ? "EXIT FOCUS" : "FOCUS MODE"}</button>
       </header>
+
+      <main>
 
       {!focusMode && missingCount > 0 && (
         <div className="recovery-banner" role="status">
@@ -1552,6 +1620,30 @@ export default function App() {
           recipeSaved={recipeSaved}
           onSaveRecipe={saveRecipe}
           onDeleteRecipe={deleteRecipe}
+          onOpenHelp={() => setHelpOpen(true)}
+          leadCues={cues[leadIndex]}
+          onJumpCue={(idx) => {
+            if (!leadDeck?.buffer) return;
+            const target = cues[leadIndex]?.[idx] ?? ((idx + 1) / 10) * leadDeck.duration;
+            leadDeck.seek(target);
+            setDeckState((x) => x + 1);
+          }}
+          onSetCue={(idx) => {
+            if (!leadDeck?.buffer) return;
+            const pos = leadDeck.position();
+            const curCues = { ...(cues[leadIndex] || {}), [idx]: pos };
+            setCues((prev) => prev.map((c, j) => (j === leadIndex ? curCues : c)));
+            if (leadDeck.trackId) {
+              patchState({ cuesByTrack: { ...loadState().cuesByTrack, [leadDeck.trackId]: curCues } });
+            }
+            setDeckState((x) => x + 1);
+          }}
+          activePad={activePad}
+          onTriggerPad={triggerPad}
+          onPreviewMix={previewMix}
+          activeFx={activeFx}
+          onHoldFxStart={handleHoldFxStart}
+          onHoldFxEnd={handleHoldFxEnd}
           harmonicMatch={harmonicMix}
           trackCount={playableCount}
         />
@@ -1570,9 +1662,16 @@ export default function App() {
         url={url}
         setUrl={setUrl}
         download={stable.download}
+        searchResults={searchResults}
+        searching={searching}
+        onDownloadUrl={stable.downloadUrl}
+        onClearSearchResults={clearSearchResults}
         busy={busy}
         ready={ready}
+        enrichingId={enrichingId}
         fmtSize={fmtSize}
+        mixMode={viewMode === "mix"}
+        playTrackNow={stable.playTrackNow}
         loadTrack={stable.loadTrack}
         downloadLocal={stable.downloadLocal}
         redownloadTrack={stable.redownloadTrack}
@@ -1656,6 +1755,7 @@ export default function App() {
           <SamplerPanel
             activeDeck={activeDeck}
             slices={slices}
+            activePad={activePad}
             dual={dual}
             ready={ready}
             makeSlices={makeSlices}
@@ -1665,9 +1765,39 @@ export default function App() {
         </>
       )}
 
-      {!focusMode && <UtilityRow {...utilityProps} />}
+      {!focusMode && (viewMode === "decks" || showMixVisuals) && <UtilityRow {...utilityProps} />}
+
+      {helpOpen && (
+        <div className="help-backdrop" role="dialog" aria-modal="true" aria-label="Quick start and keyboard shortcuts" onClick={() => setHelpOpen(false)}>
+          <div className="help-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="help-head">
+              <strong>HOW TO USE YOUTUBE DJ</strong>
+              <button ref={helpCloseRef} type="button" onClick={() => setHelpOpen(false)} aria-label="Close help">CLOSE</button>
+            </div>
+            <ol className="help-steps">
+              <li><b>1. Add songs:</b> Paste a YouTube link in the Library below and click <b>Download</b> (or use existing tracks).</li>
+              <li><b>2. Spotify Mix:</b> Stay in <b>MIX MODE</b> and click <b>START MIX</b> — audio enables, Track 1 plays, Track 2 preloads harmonically, and <b>AUTO-DJ</b> blends songs automatically at the outro.</li>
+              <li><b>3. Live control:</b> Use the keyboard anytime to jump song parts (<code>0-9</code>), fire sample slices (<code>Q-F</code>), or switch to <b>PRO DECKS</b> for manual EQ, loops, stems, and beatgrids.</li>
+            </ol>
+            <div className="help-subhead">KEYBOARD SHORTCUTS</div>
+            <div className="help-grid">
+              <div><kbd>1</kbd>–<kbd>8</kbd></div><span>Jump to Hot Cue 1–8 (or 10%–80% of track if unset, like YouTube)</span>
+              <div><kbd>Shift</kbd>+<kbd>1</kbd>–<kbd>8</kbd></div><span>Save current playhead position as Hot Cue 1–8</span>
+              <div><kbd>0</kbd> / <kbd>9</kbd></div><span>Jump to start (0%) / near end (90%)</span>
+              <div><kbd>Q</kbd><kbd>W</kbd><kbd>E</kbd><kbd>R</kbd> <kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><kbd>F</kbd></div><span>Trigger slice sampler pads 1–8</span>
+              <div><kbd>Space</kbd></div><span>Play / Pause active deck</span>
+              <div><kbd>←</kbd> / <kbd>→</kbd></div><span>Seek -5s / +5s</span>
+              <div><kbd>[</kbd> / <kbd>]</kbd></div><span>Beat-jump -4 / +4 beats</span>
+              <div><kbd>M</kbd></div><span>Mix Now (start AutoMix transition immediately)</span>
+              <div><kbd>X</kbd></div><span>Switch active deck (A / B)</span>
+              <div><kbd>?</kbd> / <kbd>Esc</kbd></div><span>Toggle this help / exit focus mode</span>
+            </div>
+          </div>
+        </div>
+      )}
 
       <span className="version" data-v={deckState} />
+      </main>
       </div>
     </>
   );
